@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <title>Pixel Autodrive · 2.5D 像素自动驾驶训练引擎</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23161824'/%3E%3Crect x='3' y='6' width='10' height='5' fill='%23ec4844'/%3E%3Crect x='5' y='4' width='6' height='2' fill='%23ffcccc'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+
+    <div id="hud" class="hud">
+      <!-- 左上：车辆状态 -->
+      <section class="panel speed-panel">
+        <div class="speed-row">
+          <span id="speed" class="speed">0</span>
+          <span class="unit">km/h</span>
+        </div>
+        <div class="row"><span class="label">状态</span><span id="status" class="value">巡航</span><span id="signal" class="dot"></span></div>
+        <div class="row"><span class="label">模式</span><span id="mode" class="value accent">教师</span></div>
+        <div class="bar"><div id="accel-bar" class="bar-fill"></div></div>
+        <div class="row small"><span id="reward" class="value">累计奖励 0.0</span></div>
+      </section>
+
+      <!-- 右上：场景信息 -->
+      <section class="panel info-panel">
+        <div class="row"><span class="label">城市</span><span id="city" class="value">seed 1</span></div>
+        <div class="row"><span class="label">回合</span><span id="episode" class="value">1000</span><span id="time" class="value dim">0.0s</span></div>
+        <div class="row"><span class="label">帧率</span><span id="fps" class="value">60</span><span id="zoom" class="value dim">×3</span></div>
+        <div class="row small"><span id="metrics" class="value dim">NPC 碰撞 0 · 主车碰撞 0</span></div>
+        <div id="toast" class="toast"></div>
+      </section>
+
+      <!-- 底部：控制条 -->
+      <section class="panel controls">
+        <button id="btn-pause" class="btn" title="空格：暂停/继续">❚❚</button>
+        <div class="seg" id="speed-seg">
+          <button data-speed="1" class="btn seg-btn active">×1</button>
+          <button data-speed="2" class="btn seg-btn">×2</button>
+          <button data-speed="4" class="btn seg-btn">×4</button>
+          <button data-speed="8" class="btn seg-btn">×8</button>
+        </div>
+        <div class="seg" id="mode-seg">
+          <button data-mode="script" class="btn seg-btn active" title="脚本教师驾驶">教师</button>
+          <button data-mode="policy" class="btn seg-btn" id="btn-policy" title="神经网络策略驾驶">策略</button>
+          <button data-mode="manual" class="btn seg-btn" title="方向键 / WASD 手动驾驶">手动</button>
+        </div>
+        <button id="btn-reset" class="btn" title="重置本回合">↻ 回合</button>
+        <button id="btn-next" class="btn" title="换一个回合">下一回合</button>
+        <div class="seg" id="overlay-seg">
+          <button data-ov="lidar" class="btn seg-btn active" title="激光雷达射线">雷达</button>
+          <button data-ov="path" class="btn seg-btn active" title="规划路径">路径</button>
+          <button data-ov="npcPaths" class="btn seg-btn" title="NPC 路径">NPC</button>
+          <button data-ov="markers" class="btn seg-btn active" title="路口标记">路口</button>
+        </div>
+        <div class="seg">
+          <button id="btn-zoom-out" class="btn" title="缩小">−</button>
+          <button id="btn-zoom-in" class="btn" title="放大">+</button>
+          <button id="btn-follow" class="btn active" title="相机跟随主车">跟随</button>
+        </div>
+        <div class="seg">
+          <input id="seed-input" class="input" type="number" value="1" min="0" max="99999" title="城市种子" />
+          <button id="btn-city" class="btn" title="按种子重新涌现城市">换城市</button>
+        </div>
+        <button id="btn-train" class="btn accent" title="打开训练面板">训练 ▸</button>
+      </section>
+    </div>
+
+    <!-- 训练面板 -->
+    <aside id="train-panel" class="train-panel hidden">
+      <header><span>训练</span><button id="btn-train-close" class="btn small">×</button></header>
+      <div class="train-body">
+        <div class="row"><span class="label">阶段</span><span id="tr-stage" class="value">未开始</span></div>
+        <div class="row"><span class="label">进度</span><span id="tr-progress" class="value dim">—</span></div>
+        <div class="row"><span class="label">当前</span><span id="tr-current" class="value">—</span></div>
+        <div class="row"><span class="label">最佳</span><span id="tr-best" class="value accent">—</span></div>
+        <canvas id="tr-chart" class="chart" width="268" height="72"></canvas>
+        <div class="buttons">
+          <button id="btn-bc" class="btn" title="用脚本教师的驾驶数据做行为克隆预训练">① 行为克隆</button>
+          <button id="btn-es" class="btn" title="以行为克隆解为锚点，用进化策略微调">② 进化策略</button>
+          <button id="btn-eval" class="btn" title="固定种子评估：教师 / 当前策略">评估</button>
+          <button id="btn-stop" class="btn" title="停止训练">停止</button>
+        </div>
+        <div id="tr-log" class="log"></div>
+        <div class="buttons">
+          <button id="btn-use" class="btn accent" title="把当前策略用于主车">用于主车 ▸</button>
+          <button id="btn-export" class="btn" title="导出权重 JSON">导出</button>
+          <label class="btn file">导入<input id="file-import" type="file" accept=".json" /></label>
+        </div>
+        <p class="hint">训练在浏览器 Worker 中进行（2 核并行），不阻塞画面。也可用 <code>npm run train</code> 在 Node 中训练并把 <code>work/ego_policy.json</code> 放到 <code>public/weights/</code>。</p>
+      </div>
+    </aside>
+
+    <div id="help" class="help hidden">
+      <b>快捷键</b><br />空格 暂停 · 1/2/3 速度 · M 切换模式 · N 下一回合 · R 重置 · 方向键/WASD 手动驾驶 · +/− 缩放 · 拖拽平移 · H 帮助
+    </div>
+    <div id="loading" class="loading"><div class="loading-box"><div class="loading-title">PIXEL AUTODRIVE</div><div id="loading-text">正在涌现城市…</div></div></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

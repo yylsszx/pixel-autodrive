@@ -1,0 +1,26 @@
+{
+  "name": "pixel-autodrive",
+  "private": true,
+  "version": "1.0.0",
+  "description": "2.5D 像素风自动驾驶训练引擎：NN 涌现城市 + 自进化脚本交通 + 主车神经策略（行为克隆 → 进化策略）",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "train": "node tools/train-node.ts",
+    "train:bc": "node tools/train-node.ts --stage bc",
+    "train:es": "node tools/train-node.ts --stage es",
+    "map": "node tools/render-map.ts"
+  },
+  "dependencies": {
+    "@fontsource/press-start-2p": "^5.2.6"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "~5.9.3",
+    "vite": "^8.4.6"
+  }
+}
