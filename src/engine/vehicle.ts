@@ -22,11 +22,15 @@ export const SPECS = {
   van: { kind: 'van', len: 5.2, wid: 1.95, wheelbase: 3.1, vmax: 28, amax: 2.8, bmax: 7.5, steerMax: 0.58, h: 2.0 },
   truck: { kind: 'truck', len: 8.0, wid: 2.4, wheelbase: 4.6, vmax: 23, amax: 1.9, bmax: 6.5, steerMax: 0.5, h: 3.0 },
   bus: { kind: 'bus', len: 11.0, wid: 2.5, wheelbase: 5.6, vmax: 20, amax: 1.5, bmax: 6.0, steerMax: 0.48, h: 3.1 },
+  apc: { kind: 'apc', len: 6.2, wid: 2.4, wheelbase: 3.6, vmax: 26, amax: 2.6, bmax: 7.5, steerMax: 0.55, h: 2.2 },
   ego: { kind: 'ego', len: 4.6, wid: 1.86, wheelbase: 2.75, vmax: 33, amax: 3.5, bmax: 9.0, steerMax: 0.6, h: 1.5 },
 } as const satisfies Record<string, VehicleSpec>;
 
 export type SpecKind = keyof typeof SPECS;
 export const NPC_KINDS: SpecKind[] = ['compact', 'sedan', 'sedan', 'suv', 'suv', 'van', 'truck', 'bus'];
+/** 战争之城：装甲车与军用卡车居多 */
+export const NPC_KINDS_WAR: SpecKind[] = ['sedan', 'suv', 'van', 'apc', 'apc', 'apc', 'truck', 'compact'];
+export const NPC_KIND_WEIGHTS_WAR = [14, 16, 10, 24, 12, 8, 10, 6];
 /** NPC 类型权重（公交车/卡车较少） */
 export const NPC_KIND_WEIGHTS = [22, 30, 30, 15, 15, 8, 6, 2];
 

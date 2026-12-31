@@ -49,22 +49,22 @@ async function scatter<R>(items: unknown[], type: string, extra: Record<string, 
 }
 
 const evaluator: Evaluator = {
-  async evalThetas(thetas, seeds, npcGenomes) {
-    return scatter<number>(Array.from(thetas), 'evalThetas', { seeds, npcGenomes: Array.from(npcGenomes) }, (p) => p);
+  async evalThetas(thetas, seeds, npcGenomes, warMix) {
+    return scatter<number>(Array.from(thetas), 'evalThetas', { seeds, npcGenomes: Array.from(npcGenomes), warMix }, (p) => p);
   },
-  async evalNpc(genomes, theta, seeds) {
-    return scatter<NpcEval>(Array.from(genomes), 'evalNpc', { theta, seeds }, (p) => p);
+  async evalNpc(genomes, theta, seeds, warMix) {
+    return scatter<NpcEval>(Array.from(genomes), 'evalNpc', { theta, seeds, warMix }, (p) => p);
   },
-  async collect(seeds, npcGenomes, theta) {
+  async collect(seeds, npcGenomes, theta, warMix) {
     const seedChunks: number[][] = Array.from({ length: pool.length }, () => []);
     seeds.forEach((s, i) => seedChunks[i % pool.length].push(s));
-    const parts = await Promise.all(seedChunks.map((ch, i) => ch.length === 0 ? Promise.resolve([]) : call<Sample[]>(i, 'collect', { seeds: ch, npcGenomes: Array.from(npcGenomes), theta })));
+    const parts = await Promise.all(seedChunks.map((ch, i) => ch.length === 0 ? Promise.resolve([]) : call<Sample[]>(i, 'collect', { seeds: ch, npcGenomes: Array.from(npcGenomes), theta, warMix })));
     return parts.flat();
   },
-  async measure(theta, seeds, npcGenomes) {
+  async measure(theta, seeds, npcGenomes, warMix) {
     const chunks: number[][] = Array.from({ length: pool.length }, () => []);
     seeds.forEach((s, i) => chunks[i % pool.length].push(s));
-    const parts = await Promise.all(chunks.map((ch, i) => ch.length === 0 ? Promise.resolve<{ perSeed: PerSeed[] }[]>([]) : call<{ perSeed: PerSeed[] }[]>(i, 'measure', { theta, seeds: ch, npcGenomes: Array.from(npcGenomes) })));
+    const parts = await Promise.all(chunks.map((ch, i) => ch.length === 0 ? Promise.resolve<{ perSeed: PerSeed[] }[]>([]) : call<{ perSeed: PerSeed[] }[]>(i, 'measure', { theta, seeds: ch, npcGenomes: Array.from(npcGenomes), warMix })));
     return summarize(parts.flatMap((p) => p[0].perSeed));
   },
 };

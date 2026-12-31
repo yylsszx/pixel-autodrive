@@ -52,16 +52,16 @@ export class BrowserEvaluator implements Evaluator {
     return parts.flat();
   }
 
-  evalThetas(thetas: Float32Array[], seeds: number[], npcGenomes: Float32Array[]): Promise<number[]> {
-    return this.scatter<number>(Array.from(thetas), 'evalThetas', { seeds, npcGenomes: Array.from(npcGenomes) });
+  evalThetas(thetas: Float32Array[], seeds: number[], npcGenomes: Float32Array[], warMix: number): Promise<number[]> {
+    return this.scatter<number>(Array.from(thetas), 'evalThetas', { seeds, npcGenomes: Array.from(npcGenomes), warMix });
   }
 
-  evalNpc(genomes: Float32Array[], theta: Float32Array, seeds: number[]): Promise<NpcEval[]> {
-    return this.scatter<NpcEval>(Array.from(genomes), 'evalNpc', { theta, seeds });
+  evalNpc(genomes: Float32Array[], theta: Float32Array, seeds: number[], warMix: number): Promise<NpcEval[]> {
+    return this.scatter<NpcEval>(Array.from(genomes), 'evalNpc', { theta, seeds, warMix });
   }
 
-  async collect(seeds: number[], npcGenomes: Float32Array[], theta?: Float32Array): Promise<Sample[]> {
-    const parts = await this.scatterSeeds<{ obs: Float32Array; act: Float32Array; obsLen: number }>(seeds, 'collect', { npcGenomes: Array.from(npcGenomes), theta });
+  async collect(seeds: number[], npcGenomes: Float32Array[], theta: Float32Array | undefined, warMix: number): Promise<Sample[]> {
+    const parts = await this.scatterSeeds<{ obs: Float32Array; act: Float32Array; obsLen: number }>(seeds, 'collect', { npcGenomes: Array.from(npcGenomes), theta, warMix });
     const out: Sample[] = [];
     for (const p of parts) {
       for (let i = 0; i < p.act.length / 2; i++) out.push({ obs: p.obs.slice(i * p.obsLen, (i + 1) * p.obsLen), act: p.act.slice(2 * i, 2 * i + 2) });
@@ -69,8 +69,8 @@ export class BrowserEvaluator implements Evaluator {
     return out;
   }
 
-  async measure(theta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[]): Promise<PolicyMetrics> {
-    const parts = await this.scatterSeeds<{ perSeed: PerSeed[] }[]>(seeds, 'measure', { theta, npcGenomes: Array.from(npcGenomes) });
+  async measure(theta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[], warMix: number): Promise<PolicyMetrics> {
+    const parts = await this.scatterSeeds<{ perSeed: PerSeed[] }[]>(seeds, 'measure', { theta, npcGenomes: Array.from(npcGenomes), warMix });
     return summarize(parts.flatMap((p) => p[0].perSeed));
   }
 

@@ -16,6 +16,8 @@ export interface RolloutOptions {
   record?: boolean;
   /** 策略驾驶时录制教师在当前状态下的纠正动作（DAgger 样本） */
   dagger?: boolean;
+  /** 战争之城模式 */
+  war?: boolean;
 }
 
 export interface Sample { obs: Float32Array; act: Float32Array; }
@@ -43,7 +45,7 @@ export interface RolloutResult {
 
 /** 运行一个回合。policy 为 null 时用脚本教师驾驶 */
 export function rollout(world: World, city: City, seed: number, policy: Mlp | null, opts: RolloutOptions = {}): RolloutResult {
-  const cfg: SimConfig = { city, episodeSeed: seed, egoMode: policy ? 'policy' : 'script', policy, world, npcCount: opts.npcCount ?? 12, horizon: opts.horizon ?? 45, npcGenomes: opts.npcGenomes, dagger: opts.dagger === true };
+  const cfg: SimConfig = { city, episodeSeed: seed, egoMode: policy ? 'policy' : 'script', policy, world, npcCount: opts.npcCount ?? 12, horizon: opts.horizon ?? 45, npcGenomes: opts.npcGenomes, dagger: opts.dagger === true, war: opts.war === true };
   const sim = new Sim(cfg);
   const tracker = new RewardTracker(opts.weights);
   const samples: Sample[] = [];
@@ -59,7 +61,7 @@ export function rollout(world: World, city: City, seed: number, policy: Mlp | nu
       if (record && !sim.done) {
         const ego = sim.ego;
         const prevSteer = ego.steerTarget / ego.spec.steerMax;
-        observe(world, ego, sim.vehicles, sim.egoPath, sim.egoInfo, prevSteer, ego.accelTarget, sim.egoSignal, obs, undefined, sim.egoState.stopGap, sim.egoState.yielding);
+        observe(world, ego, sim.vehicles, sim.egoPath, sim.egoInfo, prevSteer, ego.accelTarget, sim.egoSignal, obs, undefined, sim.egoState.stopGap, sim.egoState.yielding, sim.threatUrgency, sim.threatDist);
         samples.push({ obs: Float32Array.from(obs), act: new Float32Array([prevSteer, sim.egoState.desiredSpeed / V_DES_MAX * 2 - 1]) });
       } else if (opts.dagger && policy && !sim.done && sim.controlTicks > 1) {
         // 观测取策略实际看到的 sim.obs（上一 tick 的动作为 prevSteer/prevAccel）
@@ -82,7 +84,7 @@ export function rollout(world: World, city: City, seed: number, policy: Mlp | nu
 
 export const POLICY_SIZES = [OBS_DIM, 64, 32, 2] as const;
 
-/** 新建策略网络（输入 63 维观测，输出 [转向, 加速] ∈ [-1, 1]²） */
+/** 新建策略网络（输入 OBS_DIM 维观测，输出 [转向, 期望车速] ∈ [-1, 1]²） */
 export function newPolicy(rng: Rng): Mlp {
   return Mlp.random([...POLICY_SIZES], rng);
 }

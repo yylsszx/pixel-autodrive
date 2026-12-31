@@ -25,25 +25,28 @@ export class WorkerCore {
     return this.scratch;
   }
 
+  /** 战争之城回合占比：按种子奇偶交替 */
+  private warFor(seed: number, warMix: number): boolean { return warMix >= 1 ? true : warMix <= 0 ? false : seed % 2 === 0; }
+
   /** 每个候选在同一组种子上的平均回报 */
-  evalThetas(thetas: Float32Array[], seeds: number[], npcGenomes: Float32Array[]): number[] {
+  evalThetas(thetas: Float32Array[], seeds: number[], npcGenomes: Float32Array[], warMix = 0): number[] {
     const out = new Array<number>(thetas.length).fill(0);
     for (let k = 0; k < thetas.length; k++) {
       const net = this.netFor(thetas[k]);
       let s = 0;
-      for (const seed of seeds) s += rollout(this.world, this.city, seed, net, { npcGenomes }).reward;
+      for (const seed of seeds) s += rollout(this.world, this.city, seed, net, { npcGenomes, war: this.warFor(seed, warMix) }).reward;
       out[k] = s / Math.max(1, seeds.length);
     }
     return out;
   }
 
   /** NPC 基因组适应度：给主车制造的压力 − 自身违规 */
-  evalNpc(genomes: Float32Array[], theta: Float32Array, seeds: number[]): NpcEval[] {
+  evalNpc(genomes: Float32Array[], theta: Float32Array, seeds: number[], warMix = 0): NpcEval[] {
     const net = this.netFor(theta);
     return genomes.map((g) => {
       let fitness = 0; let egoColl = 0; let npcColl = 0; let npcRed = 0; let hb = 0;
       for (const seed of seeds) {
-        const r = rollout(this.world, this.city, seed, net, { npcGenomes: [g] });
+        const r = rollout(this.world, this.city, seed, net, { npcGenomes: [g], war: this.warFor(seed, warMix) });
         fitness += 0.6 * r.egoHardBrakes + 1.5 * r.nearMisses - 3 * r.npcCollisions - 5 * r.npcRedLights - 12 * r.npcFaultEgoCollisions;
         egoColl += r.npcFaultEgoCollisions; npcColl += r.npcCollisions; npcRed += r.npcRedLights; hb += r.egoHardBrakes;
       }
@@ -53,23 +56,23 @@ export class WorkerCore {
   }
 
   /** 教师驾驶录制样本；给出 theta 时改为策略驾驶 + 教师纠正（DAgger） */
-  collect(seeds: number[], npcGenomes: Float32Array[], theta?: Float32Array): Sample[] {
+  collect(seeds: number[], npcGenomes: Float32Array[], theta?: Float32Array, warMix = 0): Sample[] {
     const out: Sample[] = [];
     if (theta) {
       const net = this.netFor(theta);
-      for (const seed of seeds) out.push(...rollout(this.world, this.city, seed, net, { dagger: true, npcGenomes }).samples);
+      for (const seed of seeds) out.push(...rollout(this.world, this.city, seed, net, { dagger: true, npcGenomes, war: this.warFor(seed, warMix) }).samples);
     } else {
-      for (const seed of seeds) out.push(...rollout(this.world, this.city, seed, null, { record: true, npcGenomes }).samples);
+      for (const seed of seeds) out.push(...rollout(this.world, this.city, seed, null, { record: true, npcGenomes, war: this.warFor(seed, warMix) }).samples);
     }
     return out;
   }
 
   /** 指标测量：theta 为 null 时用教师；返回汇总与逐回合明细（便于多 Worker 合并） */
-  measure(theta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[]): { metrics: PolicyMetrics; perSeed: PerSeed[] } {
+  measure(theta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[], warMix = 0): { metrics: PolicyMetrics; perSeed: PerSeed[] } {
     const net = theta ? this.netFor(theta) : null;
     const perSeed: PerSeed[] = [];
     for (const seed of seeds) {
-      const r = rollout(this.world, this.city, seed, net, { npcGenomes });
+      const r = rollout(this.world, this.city, seed, net, { npcGenomes, war: this.warFor(seed, warMix) });
       perSeed.push({ seed, reward: r.reward, distance: r.distance, clean: r.egoCollisions === 0 && r.redLights === 0 && r.doneReason !== 'hitStatic', egoCollisions: r.egoCollisions, redLights: r.redLights, nearMisses: r.nearMisses, doneReason: r.doneReason });
     }
     return { metrics: summarize(perSeed), perSeed };

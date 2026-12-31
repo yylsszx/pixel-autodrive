@@ -22,10 +22,11 @@ export interface NpcEval { fitness: number; egoCollisions: number; npcCollisions
 
 /** 评估后端：把回合运行分发给 Worker 池 */
 export interface Evaluator {
-  evalThetas(thetas: Float32Array[], seeds: number[], npcGenomes: Float32Array[]): Promise<number[]>;
-  evalNpc(genomes: Float32Array[], theta: Float32Array, seeds: number[]): Promise<NpcEval[]>;
-  collect(seeds: number[], npcGenomes: Float32Array[], theta?: Float32Array): Promise<Sample[]>;
-  measure(theta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[]): Promise<PolicyMetrics>;
+  /** warMix：战争之城回合占比（0 无 / 0.5 按种子奇偶交替 / 1 全部） */
+  evalThetas(thetas: Float32Array[], seeds: number[], npcGenomes: Float32Array[], warMix: number): Promise<number[]>;
+  evalNpc(genomes: Float32Array[], theta: Float32Array, seeds: number[], warMix: number): Promise<NpcEval[]>;
+  collect(seeds: number[], npcGenomes: Float32Array[], theta: Float32Array | undefined, warMix: number): Promise<Sample[]>;
+  measure(theta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[], warMix: number): Promise<PolicyMetrics>;
 }
 
 export type TrainStage = 'idle' | 'collect' | 'bc' | 'es' | 'npc' | 'eval' | 'done' | 'stopped';
@@ -47,8 +48,8 @@ export interface TrainProgress {
   log: string[];
 }
 
-export interface BCOptions { episodes?: number; epochs?: number; lr?: number; daggerRounds?: number; daggerEpisodes?: number; }
-export interface ESOptions { generations?: number; population?: number; seedsPerCand?: number; evalSeeds?: number; npcEvery?: number; npcCount?: number; sigma?: number; stepRel?: number; }
+export interface BCOptions { episodes?: number; epochs?: number; lr?: number; daggerRounds?: number; daggerEpisodes?: number; warMix?: number; }
+export interface ESOptions { generations?: number; population?: number; seedsPerCand?: number; evalSeeds?: number; npcEvery?: number; npcCount?: number; sigma?: number; stepRel?: number; warMix?: number; }
 
 export class Trainer {
   readonly net: Mlp;
@@ -102,7 +103,8 @@ export class Trainer {
     this.progress.stage = 'collect'; this.progress.text = `教师驾驶录制中 0/${episodes}`; this.emit();
     const seeds: number[] = [];
     for (let i = 0; i < episodes; i++) seeds.push(5000 + i);
-    const samples = await this.evaluator.collect(seeds, this.npcGenomes);
+    const wm = opts.warMix ?? 0.5;
+    const samples = await this.evaluator.collect(seeds, this.npcGenomes, undefined, wm);
     if (this.stopped) { this.progress.stage = 'stopped'; this.progress.text = '已停止'; this.emit(); return; }
     this.log(`行为克隆：采集 ${samples.length} 个样本（${episodes} 回合）`);
     this.progress.stage = 'bc';
@@ -118,7 +120,7 @@ export class Trainer {
     this.log(`行为克隆：训练损失 ${res.trainLoss.toFixed(4)}，验证损失 ${res.valLoss.toFixed(4)}`);
     // 检查点选择：在固定种子上评估（干净回合优先，再比回报），保留最佳
     const evalSeeds = [7000, 7001, 7002, 7003, 7004, 7005, 7006, 7007];
-    let best = await this.evaluator.measure(Float32Array.from(this.net.toVector()), evalSeeds, this.npcGenomes);
+    let best = await this.evaluator.measure(Float32Array.from(this.net.toVector()), evalSeeds, this.npcGenomes, wm);
     let bestTheta = Float32Array.from(this.net.toVector());
     this.log(`BC 检查点 0：干净 ${Math.round(best.cleanRate * 100)}% 回报 ${best.reward.toFixed(1)}`);
     // DAgger：让当前策略驾驶，教师在策略访问到的状态上给出纠正动作，再以较小学习率继续训练
@@ -128,14 +130,14 @@ export class Trainer {
       const dSeeds: number[] = [];
       for (let i = 0; i < (opts.daggerEpisodes ?? 16); i++) dSeeds.push(5100 + round * 100 + i);
       this.progress.text = `DAgger 第 ${round + 1}/${rounds} 轮：策略驾驶 + 教师纠正采集中`; this.emit();
-      const dagger = await this.evaluator.collect(dSeeds, this.npcGenomes, Float32Array.from(bestTheta));
+      const dagger = await this.evaluator.collect(dSeeds, this.npcGenomes, Float32Array.from(bestTheta), wm);
       if (this.stopped) break;
       const mixed = samples.concat(dagger, dagger);
       // 从最佳检查点出发做微调
       this.net.loadVector(bestTheta);
       res = train(mixed, Math.max(6, Math.round((opts.epochs ?? 16) * 0.5)), (opts.lr ?? 3e-3) * 0.4);
       this.log(`DAgger 第 ${round + 1} 轮：新增 ${dagger.length} 个纠正样本，验证损失 ${res.valLoss.toFixed(4)}`);
-      const mm = await this.evaluator.measure(Float32Array.from(this.net.toVector()), evalSeeds, this.npcGenomes);
+      const mm = await this.evaluator.measure(Float32Array.from(this.net.toVector()), evalSeeds, this.npcGenomes, wm);
       const better = betterPolicy(mm, best);
       this.log(`BC 检查点 ${round + 1}：干净 ${Math.round(mm.cleanRate * 100)}% 回报 ${mm.reward.toFixed(1)}${better ? ' ★' : ''}`);
       if (better) { best = mm; bestTheta = Float32Array.from(this.net.toVector()); }
@@ -156,6 +158,7 @@ export class Trainer {
     if (!this.hasPolicy) { this.log('尚未做行为克隆，先以随机网络开始 ES'); }
     const gens = opts.generations ?? 10;
     const seedsPerCand = opts.seedsPerCand ?? 3;
+    const wm = opts.warMix ?? 0.5;
     const evalSeeds: number[] = [];
     const nEval = opts.evalSeeds ?? 4;
     for (let i = 0; i < nEval; i++) evalSeeds.push(7100 + i);
@@ -171,11 +174,11 @@ export class Trainer {
       const info = await this.es.step(g, async (thetas, sd) => {
         this.progress.text = `进化策略 第 ${g + 1}/${gens} 代：评估 ${thetas.length} 个候选 × ${sd.length} 回合`;
         this.emit();
-        return this.evaluator.evalThetas(thetas, sd, this.npcGenomes);
+        return this.evaluator.evalThetas(thetas, sd, this.npcGenomes, wm);
       }, seeds);
       // 用固定评估种子衡量当前均值策略
       const theta = Float32Array.from(this.es.theta);
-      const m = await this.evaluator.measure(theta, evalSeeds, this.npcGenomes);
+      const m = await this.evaluator.measure(theta, evalSeeds, this.npcGenomes, wm);
       this.progress.history.push(m.reward);
       this.progress.current = m.reward;
       this.progress.text = `进化策略 第 ${g + 1}/${gens} 代：训练 ${info.meanFitness.toFixed(1)}（±${info.std.toFixed(1)}）评估 ${m.reward.toFixed(1)}`;
@@ -188,7 +191,7 @@ export class Trainer {
       if ((opts.npcEvery ?? 2) > 0 && (g + 1) % (opts.npcEvery ?? 2) === 0 && g + 1 < gens) {
         this.progress.stage = 'npc'; this.progress.text = `NPC 群体进化：评估 ${this.npcGenomes.length} 个基因组`; this.emit();
         const npcSeeds = [8000 + g * 2, 8001 + g * 2];
-        const scores = await this.evaluator.evalNpc(this.npcGenomes, this.bestTheta ?? theta, npcSeeds);
+        const scores = await this.evaluator.evalNpc(this.npcGenomes, this.bestTheta ?? theta, npcSeeds, wm);
         const fit = scores.map((s) => s.fitness);
         const before = scores.map((s) => s.fitness.toFixed(1)).join(' ');
         this.npcGenomes = evolveNpc(this.npcGenomes, fit, this.rng);
@@ -201,8 +204,8 @@ export class Trainer {
       const finalSeeds: number[] = [];
       for (let i = 0; i < 12; i++) finalSeeds.push(7300 + i);
       const [ma, mb] = await Promise.all([
-        this.evaluator.measure(this.anchorTheta, finalSeeds, this.npcGenomes),
-        this.evaluator.measure(this.bestTheta, finalSeeds, this.npcGenomes),
+        this.evaluator.measure(this.anchorTheta, finalSeeds, this.npcGenomes, wm),
+        this.evaluator.measure(this.bestTheta, finalSeeds, this.npcGenomes, wm),
       ]);
       const pickEs = betterPolicy(mb, ma);
       this.log(`最终选择（12 回合）：BC 干净 ${Math.round(ma.cleanRate * 100)}% 回报 ${ma.reward.toFixed(1)} vs ES 干净 ${Math.round(mb.cleanRate * 100)}% 回报 ${mb.reward.toFixed(1)} → 采用${pickEs ? 'ES' : 'BC'}`);
@@ -216,12 +219,12 @@ export class Trainer {
   }
 
   /** 对比评估：教师 / 当前最佳策略 */
-  async evaluate(npcGenomes?: Float32Array[]): Promise<{ teacher: PolicyMetrics; policy: PolicyMetrics }> {
+  async evaluate(npcGenomes?: Float32Array[], warMix = 0.5): Promise<{ teacher: PolicyMetrics; policy: PolicyMetrics }> {
     const seeds = [7000, 7001, 7002, 7003, 7004, 7005, 7006, 7007];
     const genomes = npcGenomes ?? this.npcGenomes;
     this.progress.stage = 'eval'; this.progress.text = '评估中：教师 / 策略'; this.emit();
-    const teacher = await this.evaluator.measure(null, seeds, genomes);
-    const policy = await this.evaluator.measure(this.bestTheta ?? Float32Array.from(this.net.toVector()), seeds, genomes);
+    const teacher = await this.evaluator.measure(null, seeds, genomes, warMix);
+    const policy = await this.evaluator.measure(this.bestTheta ?? Float32Array.from(this.net.toVector()), seeds, genomes, warMix);
     this.log(`评估：教师 ${teacher.reward.toFixed(1)}（干净 ${Math.round(teacher.cleanRate * 100)}%） vs 策略 ${policy.reward.toFixed(1)}（干净 ${Math.round(policy.cleanRate * 100)}%，碰撞 ${policy.egoCollisions}，闯灯 ${policy.redLights}）`);
     this.progress.stage = 'done'; this.progress.text = '评估完成'; this.emit();
     return { teacher, policy };

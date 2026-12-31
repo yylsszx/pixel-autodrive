@@ -3,7 +3,7 @@
 
 import { World, SURF, newPath, pathNearestS, type Path } from './world.ts';
 import { City, HALF_WIDTH, LANES_PER_DIR, SPEED_LIMIT } from './citynn.ts';
-import { Vehicle, SPECS, NPC_KINDS, NPC_KIND_WEIGHTS, type SpecKind, type VehicleSpec } from './vehicle.ts';
+import { Vehicle, SPECS, NPC_KINDS, NPC_KIND_WEIGHTS, NPC_KINDS_WAR, NPC_KIND_WEIGHTS_WAR, type SpecKind, type VehicleSpec } from './vehicle.ts';
 import { Rng, hash32 } from './rng.ts';
 import { obbOverlap, type ObbCorners } from './math.ts';
 import { drive, buildRoute, newDriveState, traits, defaultGenome, teacherGenome, findEntry, laneOffset, type DriveState, type DriveContext, type RouteInfo, type Traits, type JunctionPlan } from './npc/driver.ts';
@@ -29,12 +29,14 @@ export interface SimConfig {
   world?: World;
   /** 策略模式下同时计算教师动作（DAgger 数据采集） */
   dagger?: boolean;
+  /** 战争之城：弹着预警、检查站任务 */
+  war?: boolean;
   /** 主车生成点附近搜索的起点（默认城市中心） */
 }
 
 export interface SimEvent {
   t: number;
-  type: 'collision' | 'hitStatic' | 'redLight' | 'nearMiss' | 'stuck' | 'npcRedLight' | 'offRoad';
+  type: 'collision' | 'hitStatic' | 'redLight' | 'nearMiss' | 'stuck' | 'npcRedLight' | 'offRoad' | 'explosion' | 'shellHit' | 'checkpoint' | 'missionComplete';
   a: number;
   b: number;
   x: number;
@@ -53,6 +55,8 @@ export interface SimMetrics {
   ticks: number;
   distance: number;
   npcRedLights: number;
+  shellHits: number;
+  checkpoints: number;
 }
 
 export class Sim {
@@ -79,6 +83,21 @@ export class Sim {
   obs = new Float32Array(OBS_DIM);
   /** 教师在当前状态下的动作（dagger 模式下每个控制 tick 更新） */
   readonly teacherAct = new Float32Array(2);
+  // ---- 战争之城 ----
+  /** 弹着预警：{x, y, tImpact} */
+  readonly shells: { x: number; y: number; tImpact: number }[] = [];
+  private nextShellT = 3;
+  /** 当前检查站（导航目标） */
+  checkpoint: { x: number; y: number } | null = null;
+  checkpointIdx = 0;
+  readonly totalCheckpoints = 5;
+  /** 被炸毁的 NPC 残骸（渲染用） */
+  readonly warWrecks: { x: number; y: number; heading: number; kind: number; t: number }[] = [];
+  /** 本 tick 新产生的爆炸（渲染特效用，由外部读取后清理） */
+  explosions: { x: number; y: number; t: number }[] = [];
+  /** 观测用：威胁紧急度 / 距离 */
+  threatUrgency = 0;
+  threatDist = 1;
   /** 最近一次雷达扫描的命中（dist, vehicle 标志）× RAYS，供渲染叠加 */
   readonly lidar = new Float32Array(RAYS * 2);
   private rayBuf: RayHit = { dist: 0, vehicle: false };
@@ -92,7 +111,7 @@ export class Sim {
   egoPathContinuity = false;
   egoOffRoad = false;
   egoSignal = -1;
-  readonly metrics: SimMetrics = { collisions: 0, egoCollisions: 0, hitStatic: 0, redLights: 0, nearMisses: 0, offRoadTicks: 0, hardBrakeTicks: 0, ticks: 0, distance: 0, npcRedLights: 0 };
+  readonly metrics: SimMetrics = { collisions: 0, egoCollisions: 0, hitStatic: 0, redLights: 0, nearMisses: 0, offRoadTicks: 0, hardBrakeTicks: 0, ticks: 0, distance: 0, npcRedLights: 0, shellHits: 0, checkpoints: 0 };
   nextId = 1;
   private lastJunction: number[] = [];
   private prevDistLine: number[] = [];
@@ -140,6 +159,98 @@ export class Sim {
     this.npcInfos.push(this.egoInfo);
     const n = cfg.npcCount ?? 12;
     for (let i = 0; i < n; i++) this.trySpawnNPC(12, 120, true);
+  }
+
+  /** 战争之城：把检查站放在主车规划路径的前方（约 40–70 m 处的路面点），像赛道检查点一样"顺路"出现；
+   *  路径太短时退而取主车前方 60–90 m 的路面点。这样任务可以通过正常驾驶完成，而弹着预警才是真正的阻碍。 */
+  private pickCheckpoint(): void {
+    const path = this.egoPath;
+    if (path.xs.length < 3 || path.total < 28) { this.checkpoint = null; return; } // 路径太短：等下一次规划
+    // 取路径上 28 m 之外、靠近末端的点；避免落在路口区域内
+    for (let k = 0; k < 4; k++) {
+      const want = Math.max(28, path.total * (0.7 + this.rng.next() * 0.3));
+      const i = Math.min(path.xs.length - 1, Math.max(0, Math.round((want / path.total) * (path.xs.length - 1))));
+      const x = path.xs[i]; const y = path.ys[i];
+      if (Math.hypot(x - this.ego.x, y - this.ego.y) >= 24 && this.world.isRoad(x, y) && this.world.junctionIdAt(x, y) < 0) {
+        this.checkpoint = { x, y };
+        return;
+      }
+    }
+    this.checkpoint = null;
+  }
+
+  /** 战争之城逻辑（每个控制 tick）：弹着预警生成与落地、检查站到达判定 */
+  private updateWar(): void {
+    const ego = this.ego;
+    // 新的弹着预警：偏向主车前方路径
+    if (this.time >= this.nextShellT) {
+      let tx: number; let ty: number;
+      if (this.rng.next() < 0.65 && this.egoPath.xs.length > 1) {
+        const s = this.egoInfo.s + 22 + this.rng.next() * 40;
+        const i = Math.min(this.egoPath.xs.length - 1, Math.max(0, Math.round(s / Math.max(0.5, this.egoPath.total / this.egoPath.xs.length))));
+        const dx = this.egoPath.xs[i] - ego.x; const dy = this.egoPath.ys[i] - ego.y;
+        const l = Math.hypot(dx, dy) || 1;
+        tx = ego.x + dx / l * Math.min(l, 22 + this.rng.next() * 40) + (this.rng.next() - 0.5) * 8;
+        ty = ego.y + dy / l * Math.min(l, 22 + this.rng.next() * 40) + (this.rng.next() - 0.5) * 8;
+      } else {
+        const a = this.rng.next() * Math.PI * 2; const r = 12 + this.rng.next() * 35;
+        tx = ego.x + Math.cos(a) * r; ty = ego.y + Math.sin(a) * r;
+      }
+      this.shells.push({ x: tx, y: ty, tImpact: this.time + 1.7 });
+      this.nextShellT = this.time + 4.5 + this.rng.next() * 4;
+    }
+    // 落地
+    for (let i = this.shells.length - 1; i >= 0; i--) {
+      const sh = this.shells[i];
+      if (this.time < sh.tImpact) continue;
+      this.shells.splice(i, 1);
+      this.explosions.push({ x: sh.x, y: sh.y, t: this.time });
+      this.events.push({ t: this.time, type: 'explosion', a: 0, b: 0, x: sh.x, y: sh.y, fault: 0 });
+      // 主车受损
+      if (Math.hypot(ego.x - sh.x, ego.y - sh.y) < 6) {
+        this.metrics.shellHits++;
+        this.events.push({ t: this.time, type: 'shellHit', a: ego.id, b: 0, x: ego.x, y: ego.y, fault: ego.id });
+        this.terminate('shellHit');
+      }
+      // NPC 被炸毁 → 残骸
+      for (let k = this.vehicles.length - 1; k >= 0; k--) {
+        const v = this.vehicles[k];
+        if (v.isEgo) continue;
+        if (Math.hypot(v.x - sh.x, v.y - sh.y) < 5.5) {
+          this.warWrecks.push({ x: v.x, y: v.y, heading: v.heading, kind: v.spec.kind === 'apc' || v.spec.kind === 'truck' ? 2 : v.spec.kind === 'van' || v.spec.kind === 'suv' ? 2 : Math.floor(this.rng.next() * 2), t: this.time });
+          this.removeVehicle(k);
+        }
+      }
+    }
+    // 检查站
+    // 检查站：等规划路径就绪后再选（放在路径前方），避免开局落在别的街上
+    if (!this.checkpoint) this.pickCheckpoint();
+    const cp = this.checkpoint;
+    if (cp && Math.hypot(ego.x - cp.x, ego.y - cp.y) < 9) {
+      this.metrics.checkpoints++;
+      this.events.push({ t: this.time, type: 'checkpoint', a: ego.id, b: this.checkpointIdx, x: cp.x, y: cp.y, fault: 0 });
+      this.checkpointIdx++;
+      if (this.checkpointIdx >= this.totalCheckpoints) {
+        this.events.push({ t: this.time, type: 'missionComplete', a: ego.id, b: 0, x: cp.x, y: cp.y, fault: 0 });
+        this.terminate('missionComplete');
+      } else this.pickCheckpoint();
+    }
+    // 观测用的威胁特征：沿路径前方 34 m 内最近弹着点
+    this.threatUrgency = 0; this.threatDist = 1;
+    if (this.shells.length > 0 && this.egoPath.xs.length > 1) {
+      let best = Infinity;
+      for (const th of this.shells) {
+        const dtI = th.tImpact - this.time;
+        if (dtI > 2.5) continue;
+        const sT = pathNearestS(this.egoPath, th.x, th.y, Math.max(0, this.egoInfo.s + 1), this.egoInfo.s + 34);
+        const i = Math.min(this.egoPath.xs.length - 1, Math.max(0, Math.round(sT / Math.max(0.5, this.egoPath.total / this.egoPath.xs.length))));
+        if (Math.hypot(th.x - this.egoPath.xs[i], th.y - this.egoPath.ys[i]) > 8) continue;
+        const urg = (2.5 - dtI) / 2.5;
+        if (urg > this.threatUrgency) this.threatUrgency = urg;
+        if (sT < best) best = sT;
+      }
+      if (best < Infinity) this.threatDist = Math.max(0, Math.min(1, (best - this.egoInfo.s) / 34));
+    }
   }
 
   private spawnEgo(): Vehicle {
@@ -219,10 +330,12 @@ export class Sim {
       if (solid) continue;
       // 类型（加权）
       let totalW = 0;
-      for (const w of NPC_KIND_WEIGHTS) totalW += w;
+      for (const w of (this.cfg.war ? NPC_KIND_WEIGHTS_WAR : NPC_KIND_WEIGHTS)) totalW += w;
+      const kinds = this.cfg.war ? NPC_KINDS_WAR : NPC_KINDS;
+      const weights = this.cfg.war ? NPC_KIND_WEIGHTS_WAR : NPC_KIND_WEIGHTS;
       let pick = this.rng.next() * totalW;
       let kind: SpecKind = 'sedan';
-      for (let k = 0; k < NPC_KINDS.length; k++) { pick -= NPC_KIND_WEIGHTS[k]; if (pick <= 0) { kind = NPC_KINDS[k]; break; } }
+      for (let k = 0; k < kinds.length; k++) { pick -= weights[k]; if (pick <= 0) { kind = kinds[k]; break; } }
       const v = new Vehicle(this.nextId++, SPECS[kind], x, y, heading, Math.min(SPEED_LIMIT[hit.cls] * 0.5, 8));
       v.colorIdx = 1 + this.rng.int(11);
       const gi = (this.vehicles.length - 1) % this.genomes.length;
@@ -362,6 +475,7 @@ export class Sim {
   private controlTick(): void {
     this.controlTicks++;
     this.updateJunctionCtl();
+    if (this.cfg.war) this.updateWar();
     // NPC
     for (let i = 0; i < this.vehicles.length; i++) {
       const v = this.vehicles[i];
@@ -376,7 +490,7 @@ export class Sim {
     }
     // 主车
     const ego = this.ego;
-    const egoCtx: DriveContext = { world: this.world, v: ego, t: this.time, dt: CONTROL_DT, others: this.vehicles, states: this.states, traits: this.teacher, rng: this.routeRng, requestEntry: (jId, entryIdx, turn, out) => this.requestEntry(jId, entryIdx, turn, ego, out) };
+    const egoCtx: DriveContext = { world: this.world, v: ego, t: this.time, dt: CONTROL_DT, others: this.vehicles, states: this.states, traits: this.teacher, rng: this.routeRng, requestEntry: (jId, entryIdx, turn, out) => this.requestEntry(jId, entryIdx, turn, ego, out), goal: this.cfg.war ? this.checkpoint : null, threats: this.cfg.war ? this.shells : undefined };
     const prevPlan = this.egoState.plan;
     const prevUTurn = this.egoState.uTurn;
     if (this.cfg.egoMode === 'script') {
@@ -399,7 +513,7 @@ export class Sim {
       const t = drive(egoCtx, this.egoState, this.egoPath, this.egoInfo);
       this.teacherAct[0] = t.steer / ego.spec.steerMax;
       this.teacherAct[1] = this.egoState.desiredSpeed / V_DES_MAX * 2 - 1;
-      observe(this.world, ego, this.vehicles, this.egoPath, this.egoInfo, this.prevSteer, this.prevAccel, this.egoSignal, this.obs, this.lidar, this.egoState.stopGap, this.egoState.yielding);
+      observe(this.world, ego, this.vehicles, this.egoPath, this.egoInfo, this.prevSteer, this.prevAccel, this.egoSignal, this.obs, this.lidar, this.egoState.stopGap, this.egoState.yielding, this.threatUrgency, this.threatDist);
       // 策略输出 [转向 −1..1, 期望车速 0..V_DES_MAX]；底层 P 控制跟踪期望车速，教师的紧急制动作为安全盾
       const a = this.policy.forward(this.obs);
       const steer = Math.max(-1, Math.min(1, a[0])) * ego.spec.steerMax;

@@ -15,6 +15,9 @@ export interface RewardWeights {
   jerk: number;
   latAccel: number;
   idle: number;
+  shellHit: number;
+  checkpoint: number;
+  missionComplete: number;
 }
 
 export const DEFAULT_WEIGHTS: RewardWeights = {
@@ -31,6 +34,9 @@ export const DEFAULT_WEIGHTS: RewardWeights = {
   latAccel: -0.02,
   /** 非合法等待（红灯 / 让行 / 排队）情况下静止的每 tick 惩罚 */
   idle: -0.05,
+  shellHit: -30,
+  checkpoint: 20,
+  missionComplete: 30,
 };
 
 export type RewardKey = keyof RewardWeights;
@@ -48,7 +54,7 @@ export class RewardTracker {
 
   constructor(w: RewardWeights = DEFAULT_WEIGHTS) {
     this.w = w;
-    this.parts = { progress: 0, collision: 0, hitStatic: 0, redLight: 0, nearMiss: 0, stuck: 0, offRoad: 0, hardBrake: 0, jerk: 0, latAccel: 0, idle: 0 };
+    this.parts = { progress: 0, collision: 0, hitStatic: 0, redLight: 0, nearMiss: 0, stuck: 0, offRoad: 0, hardBrake: 0, jerk: 0, latAccel: 0, idle: 0, shellHit: 0, checkpoint: 0, missionComplete: 0 };
   }
 
   /** 在每个控制 tick 的物理更新之后调用 */
@@ -83,6 +89,9 @@ export class RewardTracker {
       else if (e.type === 'redLight') val = this.w.redLight;
       else if (e.type === 'nearMiss') val = ego.speed > 1 ? this.w.nearMiss : 0; // 静止时被别人贴近不算自己的险情
       else if (e.type === 'stuck') val = this.w.stuck;
+      else if (e.type === 'shellHit') val = this.w.shellHit;
+      else if (e.type === 'checkpoint') val = this.w.checkpoint;
+      else if (e.type === 'missionComplete') val = this.w.missionComplete;
       if (val !== 0) {
         r += val;
         const key = e.type as RewardKey;

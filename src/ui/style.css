@@ -87,3 +87,55 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
   .btn { padding: 5px 6px; font-size: 8px; }
   .train-panel { width: calc(100% - 28px); top: auto; bottom: 80px; }
 }
+
+/* ---- 视角 / 清晰度 / 战争 ---- */
+#view { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+body { overscroll-behavior: none; -webkit-touch-callout: none; }
+.slider { -webkit-appearance: none; appearance: none; width: 96px; height: 20px; background: transparent; margin: 0 4px; cursor: pointer; }
+.slider::-webkit-slider-runnable-track { height: 6px; background: #2a2d3a; border: 2px solid #000; }
+.slider::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -6px; background: var(--accent); border: 2px solid #000; box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.5); }
+.slider::-moz-range-track { height: 6px; background: #2a2d3a; border: 2px solid #000; }
+.slider::-moz-range-thumb { width: 10px; height: 10px; border-radius: 0; background: var(--accent); border: 2px solid #000; }
+.value.small { font-size: 8px; }
+.war-btn { background: #5a2a28; }
+.war-btn.active { background: #e0503a; color: #fff; }
+.war-panel { position: absolute; right: 14px; top: 150px; min-width: 190px; border-color: #e0503a; }
+.war-title { color: #ff7a5c; margin-bottom: 6px; }
+#war-shells.alert { color: #ff5a44; animation: blink 0.5s steps(2) infinite; }
+@keyframes blink { to { opacity: 0.25; } }
+body.war .speed-panel { border-color: #e0503a; }
+.toast { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 8; pointer-events: none; max-width: calc(100% - 28px); padding: 8px 12px; text-align: center; background: var(--panel); border: 2px solid var(--accent); }
+
+/* ---- 触控驾驶（手动模式） ---- */
+.touch-drive { display: none; position: fixed; left: 0; right: 0; bottom: 92px; padding: 0 16px; justify-content: space-between; align-items: flex-end; pointer-events: none; z-index: 5; }
+body.manual .touch-drive { display: flex; }
+.steer { pointer-events: auto; position: relative; width: 44vw; max-width: 300px; height: 64px; background: rgba(22, 24, 36, 0.75); border: 2px solid var(--line); box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.45); touch-action: none; }
+.steer-track { position: absolute; left: 12px; right: 12px; top: 50%; height: 2px; background: var(--dim); }
+.steer-knob { position: absolute; left: 50%; top: 50%; width: 28px; height: 28px; margin: -14px 0 0 -14px; background: var(--accent); border: 2px solid #000; box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.5); }
+.pedals { pointer-events: auto; display: flex; gap: 12px; }
+.pedal { font: inherit; font-size: 10px; color: var(--fg); width: 84px; height: 84px; border: 2px solid var(--line); background: rgba(22, 24, 36, 0.75); box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.45); touch-action: none; user-select: none; -webkit-user-select: none; }
+.pedal.throttle { background: rgba(60, 120, 70, 0.8); }
+.pedal.brake { background: rgba(150, 50, 44, 0.8); }
+.pedal.pressed { transform: translate(2px, 2px); box-shadow: none; filter: brightness(1.3); }
+.menu-btn { display: none; }
+
+/* ---- 触屏设备：控制条折叠为菜单，驾驶控件贴底，避开刘海 ---- */
+@media (pointer: coarse) {
+  .btn { padding: 9px 10px; }
+  .info-panel { display: none; }
+  .help { display: none !important; }
+  .menu-btn { display: block; position: fixed; right: calc(14px + env(safe-area-inset-right)); top: calc(14px + env(safe-area-inset-top)); width: 44px; height: 44px; font-size: 16px; z-index: 7; }
+  .controls { display: none; }
+  body.menu-open .controls { display: flex; position: fixed; left: 50%; top: 50%; bottom: auto; transform: translate(-50%, -50%); width: min(560px, calc(100% - 28px)); max-width: none; max-height: calc(100vh - 32px); overflow: auto; z-index: 7; }
+  body.menu-open .touch-drive { display: none; }
+  .touch-drive { bottom: calc(16px + env(safe-area-inset-bottom)); padding: 0 calc(16px + env(safe-area-inset-left)) 0 calc(16px + env(safe-area-inset-right)); padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
+  .toast { top: auto; bottom: calc(112px + env(safe-area-inset-bottom)); }
+  .speed-panel { left: calc(14px + env(safe-area-inset-left)); top: calc(14px + env(safe-area-inset-top)); }
+  .war-panel { right: calc(14px + env(safe-area-inset-right)); top: calc(150px + env(safe-area-inset-top)); }
+}
+@media (max-width: 760px) {
+  .speed-panel { min-width: 0; padding: 8px 10px; }
+  .speed { font-size: 20px; }
+  .war-panel { min-width: 0; padding: 8px 10px; font-size: 8px; }
+  .pedal { width: 76px; height: 76px; }
+}

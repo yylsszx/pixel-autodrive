@@ -9,10 +9,10 @@ parentPort!.on('message', (m: Msg) => {
   try {
     let result: unknown;
     switch (m.type) {
-      case 'evalThetas': result = core.evalThetas(m.payload.items as Float32Array[], m.payload.seeds ?? [], m.payload.npcGenomes ?? []); break;
-      case 'evalNpc': result = core.evalNpc(m.payload.items as Float32Array[], m.payload.theta as Float32Array, m.payload.seeds ?? []); break;
-      case 'collect': result = core.collect(m.payload.seeds ?? [], m.payload.npcGenomes ?? [], m.payload.theta ?? undefined); break;
-      case 'measure': result = [core.measure(m.payload.theta ?? null, m.payload.seeds ?? [], m.payload.npcGenomes ?? [])]; break;
+      case 'evalThetas': result = core.evalThetas(m.payload.items as Float32Array[], m.payload.seeds ?? [], m.payload.npcGenomes ?? [], (m.payload.warMix as number) ?? 0); break;
+      case 'evalNpc': result = core.evalNpc(m.payload.items as Float32Array[], m.payload.theta as Float32Array, m.payload.seeds ?? [], (m.payload.warMix as number) ?? 0); break;
+      case 'collect': result = core.collect(m.payload.seeds ?? [], m.payload.npcGenomes ?? [], m.payload.theta ?? undefined, (m.payload.warMix as number) ?? 0); break;
+      case 'measure': result = [core.measure(m.payload.theta ?? null, m.payload.seeds ?? [], m.payload.npcGenomes ?? [], (m.payload.warMix as number) ?? 0)]; break;
       default: throw new Error('unknown task ' + m.type);
     }
     parentPort!.postMessage({ id: m.id, result });

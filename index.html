@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <title>Pixel Autodrive · 2.5D 像素自动驾驶训练引擎</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23161824'/%3E%3Crect x='3' y='6' width='10' height='5' fill='%23ec4844'/%3E%3Crect x='5' y='4' width='6' height='2' fill='%23ffcccc'/%3E%3C/svg%3E" />
   </head>
@@ -28,8 +28,19 @@
         <div class="row"><span class="label">回合</span><span id="episode" class="value">1000</span><span id="time" class="value dim">0.0s</span></div>
         <div class="row"><span class="label">帧率</span><span id="fps" class="value">60</span><span id="zoom" class="value dim">×3</span></div>
         <div class="row small"><span id="metrics" class="value dim">NPC 碰撞 0 · 主车碰撞 0</span></div>
-        <div id="toast" class="toast"></div>
       </section>
+
+      <!-- 触屏：展开控制菜单 -->
+      <button id="btn-menu" class="btn menu-btn" title="控制菜单">☰</button>
+
+      <!-- 战争之城：任务面板 -->
+      <section id="war-panel" class="panel war-panel hidden">
+        <div class="war-title">⚡ 战争之城</div>
+        <div class="row"><span class="label">任务</span><span id="war-progress" class="value">检查站 0/5</span></div>
+        <div class="row"><span class="label">距离</span><span id="war-dist" class="value accent">—</span><span id="war-shells" class="value"></span></div>
+        <div class="row"><span class="label">得分</span><span id="war-score" class="value">0</span></div>
+      </section>
+
 
       <!-- 底部：控制条 -->
       <section class="panel controls">
@@ -53,10 +64,24 @@
           <button data-ov="npcPaths" class="btn seg-btn" title="NPC 路径">NPC</button>
           <button data-ov="markers" class="btn seg-btn active" title="路口标记">路口</button>
         </div>
+        <div class="seg" id="view-seg">
+          <button data-view="iso" class="btn seg-btn active" title="经典等距视角">等距</button>
+          <button data-view="low" class="btn seg-btn" title="低角度，更有压迫感">低角</button>
+          <button data-view="top" class="btn seg-btn" title="俯视">俯视</button>
+          <button data-view="chase" class="btn seg-btn" title="追尾视角：跟随主车朝向">追尾</button>
+        </div>
+        <div class="seg">
+          <button id="btn-rot-left" class="btn" title="逆时针旋转（Q）">⟲</button>
+          <button id="btn-rot-right" class="btn" title="顺时针旋转（E）">⟳</button>
+          <input id="pitch-slider" class="slider" type="range" min="30" max="100" value="50" title="俯仰：双指上下拖动或滑块" />
+          <span id="view-info" class="value dim small">朝向 0° · 俯仰 50%</span>
+        </div>
         <div class="seg">
           <button id="btn-zoom-out" class="btn" title="缩小">−</button>
           <button id="btn-zoom-in" class="btn" title="放大">+</button>
           <button id="btn-follow" class="btn active" title="相机跟随主车">跟随</button>
+          <button id="btn-res" class="btn active" title="清晰度：高清逻辑分辨率 / 粗像素">清晰</button>
+          <button id="btn-war" class="btn war-btn" title="切换战争之城（W）：弹着预警 + 检查站任务">⚡ 战争之城</button>
         </div>
         <div class="seg">
           <input id="seed-input" class="input" type="number" value="1" min="0" max="99999" title="城市种子" />
@@ -91,8 +116,18 @@
       </div>
     </aside>
 
+    <div id="toast" class="toast"></div>
     <div id="help" class="help hidden">
-      <b>快捷键</b><br />空格 暂停 · 1/2/3 速度 · M 切换模式 · N 下一回合 · R 重置 · 方向键/WASD 手动驾驶 · +/− 缩放 · 拖拽平移 · H 帮助
+      <b>快捷键</b><br />空格 暂停 · 1/2/3 速度 · M 模式 · N 下一回合 · R 重置 · W 战争之城 · V 追尾<br />方向键/WASD 驾驶 · Q/E 旋转视角 · +/− 缩放 · 拖拽平移（有惯性） · 右键拖拽旋转/俯仰 · H 帮助<br /><b>触控</b><br />单指拖动平移 · 双指捏合缩放 · 双指扭转旋转 · 双指上下拖动俯仰 · 双击回到跟随 · 手动模式用底部转向条与踏板
+    </div>
+
+    <!-- 触控驾驶（手动模式） -->
+    <div id="touch-drive" class="touch-drive">
+      <div id="touch-steer" class="steer"><div class="steer-track"></div><div id="steer-knob" class="steer-knob"></div></div>
+      <div class="pedals">
+        <button id="touch-brake" class="pedal brake">刹车</button>
+        <button id="touch-throttle" class="pedal throttle">油门</button>
+      </div>
     </div>
     <div id="loading" class="loading"><div class="loading-box"><div class="loading-title">PIXEL AUTODRIVE</div><div id="loading-text">正在涌现城市…</div></div></div>
     <script type="module" src="/src/main.ts"></script>

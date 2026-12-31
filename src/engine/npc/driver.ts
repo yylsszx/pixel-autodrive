@@ -118,6 +118,10 @@ export interface DriveContext {
   rng: Rng;
   /** 路口预约（由仿真核心提供）：返回 true 表示允许驶入；拒绝时 out.blockId 为阻挡我的车辆 id */
   requestEntry?: (jId: number, entryIdx: number, turn: Turn, out?: { blockId: number }) => boolean;
+  /** 导航目标（战争之城检查站）：出口选择偏向目标方向 */
+  goal?: { x: number; y: number } | null;
+  /** 弹着预警（战争之城）：{x, y, tImpact} */
+  threats?: { x: number; y: number; tImpact: number }[];
 }
 
 export interface RouteInfo {
@@ -306,11 +310,29 @@ export function buildRoute(ctx: DriveContext, st: DriveState, path: Path, info: 
     info.s = 0;
     return;
   }
-  let total = 0;
-  for (const e of exits) total += e.w;
-  let r = ctx.rng.next() * total;
-  let pick = exits[0];
-  for (const e of exits) { r -= e.w; if (r <= 0) { pick = e; break; } }
+  // 目标导向：出口方向与"路口→目标"方向的夹角越小权重越大（exp(4·cos)），无目标时按转向偏好
+  let pick: { idx: number; turn: Turn; w: number; dead: boolean } | null = null;
+  if (ctx.goal) {
+    // 目标导向：85% 选与"路口→目标"方向最一致的出口（平局按转向偏好），其余按 exp(3.5·cos) 加权随机，
+    // 保证检查站任务能沿路网到达，同时保留一点随机性
+    const gx = ctx.goal.x - j.x; const gy = ctx.goal.y - j.y;
+    const gl = Math.hypot(gx, gy) || 1;
+    let best = -Infinity;
+    for (const e of exits) {
+      const en = j.entries[e.idx];
+      const dot = (en.dx * gx + en.dy * gy) / gl;
+      e.w *= Math.exp(3.5 * dot);
+      if (dot > best + 0.05 || (Math.abs(dot - best) <= 0.05 && pick && e.w > pick.w)) { best = dot; pick = e; }
+    }
+    if (ctx.rng.next() < 0.85 && pick) { /* 使用最优出口 */ } else pick = null;
+  }
+  if (!pick) {
+    let total = 0;
+    for (const e of exits) total += e.w;
+    let r = ctx.rng.next() * total;
+    pick = exits[0];
+    for (const e of exits) { r -= e.w; if (r <= 0) { pick = e; break; } }
+  }
   let ex = j.entries[pick.idx];
   const outLanes = LANES_PER_DIR[ex.cls];
   let laneIdxOut = pick.turn === 0 && st.laneIdx >= 0 ? Math.min(st.laneIdx, outLanes - 1) : Math.round(ctx.traits.lanePref * (outLanes - 1));
@@ -469,6 +491,20 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
   }
   // 前方路口：信号灯 / 让行
   let stopGap = -1;
+  // 战争之城：弹着点在前进路径上（2.5 s 内落地）→ 在弹着点前 9 m 停住等待；已越过则继续
+  if (ctx.threats && ctx.threats.length > 0 && path.xs.length > 1) {
+    for (const th of ctx.threats) {
+      const dtI = th.tImpact - ctx.t;
+      if (dtI > 2.5) continue;
+      const sT = pathNearestS(path, th.x, th.y, Math.max(0, sMe + 1), sMe + 34);
+      const pt = pathPointAt(path, sT, tmpVec);
+      const lat = Math.hypot(th.x - pt.x, th.y - pt.y);
+      if (lat < 8 && sT > sMe + 3) {
+        const gapT = sT - sMe - 9;
+        if (stopGap < 0 || gapT < stopGap) stopGap = Math.max(0.5, gapT);
+      }
+    }
+  }
   if (info.junction && info.entry && info.distToLine >= 0 && !info.inJunction) {
     const j = info.junction;
     const canStop = (b: number): boolean => info.distToLine > (v.speed * v.speed) / (2 * b) + 1.0;

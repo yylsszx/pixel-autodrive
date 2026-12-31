@@ -1,160 +1,341 @@
-// 浏览器渲染器：逻辑低分辨率画布 + 整数倍放大（CSS image-rendering: pixelated）保持像素锐利。
-// 地面瓦片与精灵按需生成并缓存为 canvas；每帧只做贴图与少量叠加绘制。
+// 浏览器渲染器 v2：地面纹理用仿射变换贴图（旋转 / 俯仰 / 缩放交给 Canvas），静态物按区块分带烘焙缓存，
+// 动态物（车辆、灯头、特效）按深度带插入。逻辑分辨率与清晰度档位由 resize() 决定。
 import { World, CHUNK, CHUNKS_PER_SIDE } from '../engine/world.ts';
 import type { Sim } from '../engine/sim.ts';
-import { Camera, PAL } from './projection.ts';
-import { renderGroundTile } from './ground.ts';
-import { collectScene, visibleChunks, type VehiclePose } from './scene.ts';
-import type { Sprite } from './sprites.ts';
-import { RAYS } from '../engine/sensors.ts';
+import { Camera, PAL, heightScale, reproj, angleDiff } from './projection.ts';
+import { renderGroundTexture } from './ground.ts';
+import { bakeChunk, chunkStatics, spriteForFallback, pixToCanvas, BAND, type ChunkLayer } from './layers.ts';
+import { vehicleSprite, signalPoleSprite, signalHeadSprite, setBuildingYawSteps, type Sprite } from './sprites.ts';
 
-export interface OverlayFlags {
-  lidar: boolean;
-  path: boolean;
-  npcPaths: boolean;
-  markers: boolean;
+import { RAYS } from '../engine/sensors.ts';
+import type { Fx } from './fx.ts';
+
+export interface OverlayFlags { lidar: boolean; path: boolean; npcPaths: boolean; markers: boolean; }
+
+/** 渲染用的车辆位姿（可插值） */
+export interface VehiclePose { x: number; y: number; heading: number; vehicle: import('../engine/vehicle.ts').Vehicle; }
+
+export interface DrawArgs {
+  sim: Sim;
+  cam: Camera;
+  poses: VehiclePose[];
+  flags: OverlayFlags;
+  war: boolean;
+  fx: Fx;
+  /** 相机正在被手势改变：跳过静态物，待稳定后再烘焙 */
+  viewChanging: boolean;
+  /** 当前目标点（战争之城检查站），无则 null */
+  goal: { x: number; y: number } | null;
+  /** 弹着预警 [{x, y, frac}] */
+  shells: { x: number; y: number; frac: number }[];
+  /** 受击红闪 0..1 */
+  damageFlash: number;
 }
 
-interface TileEntry { canvas: HTMLCanvasElement; originSx: number; originSy: number; junctionIds: number[]; last: number; }
+interface TexEntry { canvas: HTMLCanvasElement; kpx: number; junctionIds: number[]; last: number; }
 
 const wrap = (v: number): number => ((v % CHUNKS_PER_SIDE) + CHUNKS_PER_SIDE) % CHUNKS_PER_SIDE;
 
+/** 微基准：200 次 1° 旋转贴图 vs 轴对齐贴图（各以读像素强制刷新），旋转耗时不超过轴对齐 4 倍且 < 8 ms 视为"快" */
+function benchRotate(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const dst = document.createElement('canvas'); dst.width = 320; dst.height = 320;
+    const g = dst.getContext('2d')!;
+    g.imageSmoothingEnabled = false;
+    const src = document.createElement('canvas'); src.width = 128; src.height = 128;
+    const sg = src.getContext('2d')!; sg.fillStyle = '#778'; sg.fillRect(0, 0, 128, 128);
+    const run = (rot: boolean): number => {
+      const t0 = performance.now();
+      for (let i = 0; i < 200; i++) {
+        const x = (i % 16) * 16; const y = (i % 8) * 32;
+        if (rot) g.setTransform(0.9998, 0.02, -0.02, 0.9998, x, y); else g.setTransform(1, 0, 0, 1, x, y);
+        g.drawImage(src, 0, 0);
+      }
+      g.getImageData(0, 0, 1, 1);
+      return performance.now() - t0;
+    };
+    run(true); run(false);
+    const rot = run(true); const axis = run(false);
+    return rot < Math.max(8, axis * 4);
+  } catch {
+    return false;
+  }
+}
+
 export class Renderer {
   private ctx: CanvasRenderingContext2D;
-  private tiles = new Map<string, TileEntry>();
-  private spriteCanvases = new WeakMap<Sprite, HTMLCanvasElement>();
-  private frame = 0;
-  /** 事件闪烁：{t, x, y, color} */
-  flashes: { t: number; x: number; y: number; color: string }[] = [];
-  lastTileCount = 0;
-
   private canvas: HTMLCanvasElement;
+  private textures = new Map<string, TexEntry>();
+  private layers = new Map<string, ChunkLayer>();
+  private frame = 0;
+  flashes: { t: number; x: number; y: number; color: string }[] = [];
+  /** 统计（HUD 用）：各阶段每帧耗时与峰值，便于定位卡顿 */
+  stats = { drawCalls: 0, baked: 0, pending: 0, bakeMs: 0, texMs: 0, bandMs: 0, otherMs: 0, max: { tex: 0, bake: 0, band: 0, other: 0, bakeOne: 0, texOne: 0 } };
+  private frameT0 = 0;
+  private mark(): number { const n = performance.now(); const d = n - this.frameT0; this.frameT0 = n; return d; }
+
+  /** 旋转贴图是否足够快（GPU 加速）：启动时微基准测量；软件渲染下改用逐精灵回退，避免旋转贴图拖慢帧率 */
+  rotateFast = false;
+
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('canvas 2d 不可用');
     this.ctx = ctx;
+    this.rotateFast = benchRotate();
+    setBuildingYawSteps(this.rotateFast ? 72 : 24);
   }
 
-  /** 调整逻辑分辨率：目标约 960 逻辑像素宽，放大倍数取整数 */
-  resize(cssW: number, cssH: number, dpr: number): number {
-    const M = Math.max(1, Math.round((cssW * dpr) / 640));
+  /** 调整逻辑分辨率：resTarget = 目标逻辑宽度（像素）；放大倍数取整数 */
+  resize(cssW: number, cssH: number, dpr: number, resTarget = 1280): number {
+    const M = Math.max(1, Math.round((cssW * dpr) / resTarget));
     const w = Math.max(320, Math.floor((cssW * dpr) / M));
     const h = Math.max(240, Math.floor((cssH * dpr) / M));
     if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
     return M;
   }
 
-  private tile(world: World, i: number, j: number, S: number): TileEntry {
-    const key = `${i},${j},${S}`;
-    let e = this.tiles.get(key);
+  get magnification(): number { return Math.max(1, Math.round(window.innerWidth / this.canvas.width * (window.devicePixelRatio || 1))); }
+
+  /** 地面纹理（按区块 + LOD 缓存）；generate = false 时未缓存则返回 null（由调用方画占位色块，避免一帧内生成过多） */
+  private texture(world: World, i: number, j: number, war: boolean, S: number, generate = true): TexEntry | null {
+    const kpx = S >= 4 ? 6 : S >= 3 ? 4 : 3;
+    const key = `${i},${j},${kpx},${war ? 1 : 0}`;
+    let e = this.textures.get(key);
+    if (!e && !generate) return null;
     if (!e) {
-      const t = renderGroundTile(world, i, j, S);
-      const c = document.createElement('canvas');
-      c.width = t.pix.w; c.height = t.pix.h;
-      const g = c.getContext('2d')!;
-      g.putImageData(new ImageData(new Uint8ClampedArray(t.pix.data.buffer as ArrayBuffer, t.pix.data.byteOffset, t.pix.data.byteLength), t.pix.w, t.pix.h), 0, 0);
-      e = { canvas: c, originSx: t.originSx, originSy: t.originSy, junctionIds: t.junctionIds, last: 0 };
-      this.tiles.set(key, e);
-      // 简单 LRU：超过 200 块时删掉最久未用的
-      if (this.tiles.size > 200) {
-        const entries = [...this.tiles.entries()].sort((a, b) => a[1].last - b[1].last);
-        for (let k = 0; k < 60; k++) this.tiles.delete(entries[k][0]);
+      const tt = performance.now();
+      const t = renderGroundTexture(world, i, j, kpx, war);
+      const dt = performance.now() - tt; if (dt > this.stats.max.texOne) this.stats.max.texOne = dt;
+      e = { canvas: pixToCanvas(t.pix), kpx, junctionIds: t.junctionIds, last: 0 };
+      this.textures.set(key, e);
+      if (this.textures.size > 160) {
+        const entries = [...this.textures.entries()].sort((a, b) => a[1].last - b[1].last);
+        for (let k = 0; k < 80; k++) this.textures.delete(entries[k][0]);
       }
     }
     e.last = this.frame;
     return e;
   }
 
-  private spriteCanvas(sp: Sprite): HTMLCanvasElement {
-    let c = this.spriteCanvases.get(sp);
-    if (!c) {
-      c = document.createElement('canvas');
-      c.width = sp.pix.w; c.height = sp.pix.h;
-      const g = c.getContext('2d')!;
-      g.putImageData(new ImageData(new Uint8ClampedArray(sp.pix.data.buffer as ArrayBuffer, sp.pix.data.byteOffset, sp.pix.data.byteLength), sp.pix.w, sp.pix.h), 0, 0);
-      this.spriteCanvases.set(sp, c);
+  /** 清空缓存（切换城市时） */
+  invalidateAll(): void {
+    this.textures.clear();
+    this.layers.clear();
+  }
+
+  /** 可见区块列表（核心坐标，含环面回绕的展开） */
+  visibleChunks(cam: Camera): { i: number; j: number; cx: number; cy: number; depth: number }[] {
+    const b = cam.visibleBounds(24);
+    const i0 = Math.floor(b.x0 / CHUNK); const i1 = Math.floor(b.x1 / CHUNK);
+    const j0 = Math.floor(b.y0 / CHUNK); const j1 = Math.floor(b.y1 / CHUNK);
+    const out: { i: number; j: number; cx: number; cy: number; depth: number }[] = [];
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const cx = i * CHUNK + CHUNK / 2; const cy = j * CHUNK + CHUNK / 2;
+      out.push({ i, j, cx, cy, depth: cam.depth(cx, cy) });
     }
-    return c;
+    return out;
   }
 
-  /** 清空瓦片缓存（缩放档位变化时） */
-  invalidateTiles(): void {
-    this.tiles.clear();
-  }
-
-  /** 预热可见区块的瓦片（分帧调用，返回是否完成） */
-  prewarm(world: World, cam: Camera, budgetMs: number): boolean {
-    const chunks = visibleChunks(cam);
+  /** 预热：地面纹理 + 静态层（分帧，预算毫秒）。返回是否完成 */
+  prewarm(world: World, cam: Camera, war: boolean, budgetMs: number): boolean {
     const t0 = performance.now();
+    const chunks = this.visibleChunks(cam);
     for (const c of chunks) {
-      const key = `${wrap(c.i)},${wrap(c.j)},${cam.S}`;
-      if (!this.tiles.has(key)) {
-        this.tile(world, wrap(c.i), wrap(c.j), cam.S);
-        if (performance.now() - t0 > budgetMs) return false;
-      }
+      this.texture(world, wrap(c.i), wrap(c.j), war, cam.S);
+      if (performance.now() - t0 > budgetMs) return false;
+    }
+    return this.ensureLayers(world, cam, war, chunks, budgetMs - (performance.now() - t0));
+  }
+
+  /** 图层缓存键：不含朝向 / 俯仰，缓存图层可通过重投影矩阵用于相近视角 */
+  private layerKey(c: { i: number; j: number }, cam: Camera, war: boolean): string {
+    return `${c.i},${c.j},${cam.S},${war ? 1 : 0}`;
+  }
+
+  /** 图层与当前视角的偏差是否小到只需重投影（朝向 ≤ 8°，俯仰 ≤ 0.08） */
+  private layerUsable(l: ChunkLayer | undefined, cam: Camera): l is ChunkLayer {
+    if (!l || !l.complete) return false;
+    const dy = Math.abs(angleDiff(cam.yaw, l.yaw)); const dk = Math.abs(cam.k - l.k);
+    if (dy > 0.14 || dk > 0.08) return false;
+    // 软件渲染下旋转贴图很慢：只有变换近似单位矩阵时才用缓存图层，否则走逐精灵回退
+    if (!this.rotateFast && (dy > 0.003 || dk > 0.003)) return false;
+    return true;
+  }
+
+  /** 偏差在"新鲜"范围内：无需重烘（朝向 ≤ 2.5°，俯仰 ≤ 0.03） */
+  private layerFresh(l: ChunkLayer | undefined, cam: Camera): boolean {
+    if (!l || !l.complete) return false;
+    return Math.abs(angleDiff(cam.yaw, l.yaw)) <= 0.044 && Math.abs(cam.k - l.k) <= 0.03;
+  }
+
+  private prevYaw = NaN;
+  private prevK = NaN;
+  /** 为可见区块烘焙静态层（按离相机中心远近排序，预算内尽量多），返回是否全部完成。
+   *  相机正在旋转 / 俯仰时只烘焙偏差过大（> 8°）的区块，其余等稳定后再烘，避免追尾转向时反复重烘造成垃圾回收卡顿 */
+  private ensureLayers(world: World, cam: Camera, war: boolean, chunks: { i: number; j: number; cx: number; cy: number }[], budgetMs: number): boolean {
+    const t0 = performance.now();
+    const rotating = Number.isFinite(this.prevYaw) && (Math.abs(angleDiff(cam.yaw, this.prevYaw)) > 0.0015 || Math.abs(cam.k - this.prevK) > 0.001);
+    this.prevYaw = cam.yaw; this.prevK = cam.k;
+    const keyOf = (c: { i: number; j: number }): string => this.layerKey(c, cam, war);
+    const pending = rotating
+      ? chunks.filter((c) => !this.layerUsable(this.layers.get(keyOf(c)), cam))
+      : chunks.filter((c) => !this.layerFresh(this.layers.get(keyOf(c)), cam));
+    if (pending.length === 0) return true;
+    pending.sort((a, b) => Math.hypot(a.cx - cam.cx, a.cy - cam.cy) - Math.hypot(b.cx - cam.cx, b.cy - cam.cy));
+    for (const c of pending) {
+      const tb = performance.now();
+      const l = bakeChunk(world, c.i, c.j, cam, war);
+      const db = performance.now() - tb; if (db > this.stats.max.bakeOne) this.stats.max.bakeOne = db;
+      this.layers.set(keyOf(c), l);
+      if (this.layers.size > 400) this.layers.clear();
+      if (performance.now() - t0 > budgetMs) return false;
     }
     return true;
   }
 
-  draw(sim: Sim, cam: Camera, poses: VehiclePose[], alpha: number, flags: OverlayFlags): void {
+  draw(a: DrawArgs): void {
     this.frame++;
+    this.frameT0 = performance.now();
+    const { sim, cam, poses, flags, war, fx } = a;
     const ctx = this.ctx;
     const world = sim.world;
     const ego = sim.ego;
+    let drawCalls = 0;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = false;
-    const [bg] = [PAL.grass];
-    ctx.fillStyle = `rgb(${bg[0]},${bg[1]},${bg[2]})`;
+    ctx.fillStyle = war ? 'rgb(52,56,60)' : `rgb(${PAL.grass[0]},${PAL.grass[1]},${PAL.grass[2]})`;
     ctx.fillRect(0, 0, cam.w, cam.h);
-    // 地面
-    const chunks = visibleChunks(cam);
-    this.lastTileCount = chunks.length;
-    const tileOf = (i: number, j: number): TileEntry => this.tile(world, wrap(i), wrap(j), cam.S);
-    for (const c of chunks) {
-      const e = tileOf(c.i, c.j);
-      const x = Math.round(e.originSx + (c.i - wrap(c.i)) * CHUNK * cam.S + cam.offsetX);
-      const y = Math.round(e.originSy + (c.j - wrap(c.j)) * CHUNK * cam.S * 0.5 + cam.offsetY);
-      ctx.drawImage(e.canvas, x, y);
+    const chunks = this.visibleChunks(cam);
+    chunks.sort((p, q) => p.depth - q.depth);
+    // ---- 地面纹理（仿射变换贴图）
+    const c = cam.cos; const s = cam.sin; const k = cam.k; const S = cam.S;
+    // 本帧最多生成 1 张地面纹理（约几毫秒）：其余区块先画占位色块，预热循环会随后补齐
+    let texLeft = 1;
+    const placeholder = war ? '#3a3c40' : `rgb(${PAL.grass[0]},${PAL.grass[1]},${PAL.grass[2]})`;
+    for (const ch of chunks) {
+      const tex = this.texture(world, wrap(ch.i), wrap(ch.j), war, S, texLeft > 0);
+      if (tex) texLeft = 0;
+      const X0 = ch.i * CHUNK; const Y0 = ch.j * CHUNK;
+      const kp = tex ? tex.kpx : S >= 4 ? 6 : S >= 3 ? 4 : 3;
+      // 纹理带 2 纹素出血边：纹理原点对应世界 (X0 − m/kpx, Y0 − m/kpx)
+      const Xo = X0 - 2 / kp; const Yo = Y0 - 2 / kp;
+      ctx.setTransform(S * (c - s) / kp, S * k * (c + s) / kp, -S * (s + c) / kp, S * k * (c - s) / kp, cam.offsetX + (Xo * (c - s) - Yo * (s + c)) * S, cam.offsetY + (Xo * (c + s) + Yo * (c - s)) * S * k);
+      if (tex) ctx.drawImage(tex.canvas, 0, 0);
+      else { ctx.fillStyle = placeholder; ctx.fillRect(0, 0, CHUNK * kp + 4, CHUNK * kp + 4); }
+      drawCalls++;
     }
-    // 实体
-    const scene = collectScene(world, cam, poses, (i, j) => tileOf(i, j).junctionIds, sim.time);
-    ctx.fillStyle = 'rgba(20,24,40,0.42)';
-    for (const sh of scene.shadows) {
-      ctx.beginPath();
-      if (sh.ellipse) ctx.ellipse(sh.ellipse.x, sh.ellipse.y, sh.ellipse.rx, sh.ellipse.ry, 0, 0, Math.PI * 2);
-      else if (sh.pts) { ctx.moveTo(sh.pts[0], sh.pts[1]); for (let k = 2; k < sh.pts.length; k += 2) ctx.lineTo(sh.pts[k], sh.pts[k + 1]); }
-      else continue;
-      ctx.fill();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const texMs = this.mark(); if (texMs > this.stats.max.tex) this.stats.max.tex = texMs;
+    fx.drawGround(ctx, cam);
+    // ---- 深度带范围
+    let dMin = Infinity; let dMax = -Infinity;
+    for (const ch of chunks) { const d = ch.depth; if (d - 70 < dMin) dMin = d - 70; if (d + 70 > dMax) dMax = d + 70; }
+    const bMin = Math.floor(dMin / BAND); const bMax = Math.floor(dMax / BAND);
+    // ---- 静态层：烘焙进度
+    let pendingStatics: { i: number; j: number }[] = [];
+    if (!a.viewChanging) {
+      const t0 = performance.now();
+      const done = this.ensureLayers(world, cam, war, chunks, 7);
+      this.stats.bakeMs = performance.now() - t0; if (this.stats.bakeMs > this.stats.max.bake) this.stats.max.bake = this.stats.bakeMs;
+      const stale = (ch: { i: number; j: number }): boolean => !this.layerUsable(this.layers.get(this.layerKey(ch, cam, war)), cam);
+      this.stats.pending = done ? 0 : chunks.filter(stale).length;
+      if (!done) pendingStatics = chunks.filter(stale);
+    } else pendingStatics = chunks;
+    this.stats.baked = chunks.length - pendingStatics.length;
+    // 逐精灵回退时的生成预算：手势期间不生成；否则本帧最多再花 6 ms 生成新精灵
+    const genUntil = a.viewChanging ? 0 : performance.now() + 6;
+    const view = { S: cam.S, yaw: cam.yaw, k: cam.k };
+    // ---- 动态项
+    interface Dyn { depth: number; band: number; kind: 0 | 1; pose?: VehiclePose; x: number; y: number; jId?: number; entry?: number; }
+    const dyn: Dyn[] = [];
+    for (const p of poses) { const d = cam.depth(p.x, p.y); dyn.push({ depth: d, band: Math.floor(d / BAND), kind: 0, pose: p, x: p.x, y: p.y }); }
+    for (const ch of chunks) {
+      const cs = chunkStatics(world, ch.i, ch.j, war);
+      for (const d of cs.descs) if (d.kind === 'pole' && d.jId !== undefined) { const dp = cam.depth(d.x, d.y); dyn.push({ depth: dp + 0.01, band: Math.floor((dp + 0.01) / BAND), kind: 1, x: d.x, y: d.y, jId: d.jId, entry: d.entry }); }
     }
-    const blink = (sim.time * 1.6) % 1 < 0.5;
-    // 主车屏幕位置：遮挡主车（深度在主车之前、精灵框覆盖主车）的建筑做半透明透视
+    dyn.sort((p, q) => p.depth - q.depth);
+    let dynIdx = 0;
+    // 主车屏幕位置（遮挡透视用）
     const egoPose = poses.find((p) => p.vehicle === ego);
     let ex = 0; let ey = 0;
     if (egoPose) { [ex, ey] = cam.toScreen(egoPose.x, egoPose.y, 1.5); }
-    const egoDepth = egoPose ? egoPose.x + egoPose.y : 0;
-    for (const it of scene.items) {
-      const sp = it.sprite;
-      const dx = Math.round(it.x) - sp.ax; const dy = Math.round(it.y) - sp.ay;
-      let alpha = 1;
-      if (it.kind === 'building' && egoPose && it.depth > egoDepth + 0.5 && ex >= dx - 2 && ex <= dx + sp.pix.w + 2 && ey >= dy - 2 && ey <= dy + sp.pix.h + 2) alpha = 0.42;
-      if (alpha < 1) ctx.globalAlpha = alpha;
-      ctx.drawImage(this.spriteCanvas(sp), dx, dy);
-      if (alpha < 1) ctx.globalAlpha = 1;
-      if (it.kind === 'vehicle' && it.vehicle) { const pose = poses.find((p) => p.vehicle === it.vehicle); if (pose) this.drawLights(ctx, cam, pose, sim, blink); }
+    const blink = (sim.time * 1.6) % 1 < 0.5;
+    // 可直接用的缓存图层：每块按各自的烘焙参数算重投影矩阵（T = M₁·M₀⁻¹，再加平移）
+    const usable: { l: ChunkLayer; t: [number, number, number, number]; tx: number; ty: number }[] = [];
+    if (!a.viewChanging) {
+      for (const ch of chunks) {
+        const l = this.layers.get(this.layerKey(ch, cam, war));
+        if (!this.layerUsable(l, cam)) continue;
+        const t = reproj(l.yaw, l.k, cam.yaw, cam.k);
+        usable.push({ l, t, tx: cam.offsetX - (t[0] * l.offX + t[1] * l.offY), ty: cam.offsetY - (t[2] * l.offX + t[3] * l.offY) });
+      }
     }
-    // 叠加层
+    // 软件渲染下逐精灵回退很重：每帧最多画 900 个静态物，其余留待烘焙完成
+    let fallbackLeft = this.rotateFast ? Infinity : 900;
+    for (let band = bMin; band <= bMax; band++) {
+      for (const u of usable) {
+        const cv = u.l.bands.get(band);
+        if (!cv) continue;
+        const off = u.l.offsets.get(band)!;
+        ctx.setTransform(u.t[0], u.t[1], u.t[2], u.t[3], u.tx, u.ty);
+        ctx.drawImage(cv, u.l.ax + off.ox, u.l.ay + off.oy);
+        drawCalls++;
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      // 回退：逐个绘制尚未烘焙的区块静态物；手势期间只画已缓存角度的精灵，避免旋转时建筑消失
+      for (const ch of pendingStatics) {
+        if (fallbackLeft <= 0) break;
+        const cs = chunkStatics(world, ch.i, ch.j, war);
+        for (const d of cs.descs) {
+          let depth: number;
+          if (d.kind === 'building' && d.corners) { depth = Infinity; for (let q = 0; q < 4; q++) depth = Math.min(depth, cam.depth(d.dx + d.corners[2 * q], d.dy + d.corners[2 * q + 1])); }
+          else depth = cam.depth(d.dx, d.dy);
+          if (Math.floor(depth / BAND) !== band) continue;
+          const sp = spriteForFallback(d, view, war, genUntil);
+          if (!sp) continue;
+          const [sx, sy] = cam.toScreen(d.x, d.y, 0);
+          this.drawSprite(ctx, sp, sx, sy, d.kind === 'building' && egoPose ? cam.depth(egoPose.x, egoPose.y) : NaN, d.x + d.y, ex, ey);
+          drawCalls++; fallbackLeft--;
+        }
+      }
+      while (dynIdx < dyn.length && dyn[dynIdx].band === band) {
+        const d = dyn[dynIdx++];
+        if (d.kind === 0 && d.pose) { this.drawVehicle(ctx, cam, d.pose, sim, blink, war); drawCalls++; }
+        else if (d.kind === 1 && d.jId !== undefined) {
+          const j = world.junction(d.jId);
+          if (j && d.entry !== undefined && j.entries[d.entry]) {
+            const st = world.signalState(j, j.entries[d.entry], sim.time);
+            const pole = signalPoleSprite(cam.S);
+            const head = signalHeadSprite(st, cam.S);
+            const [sx, sy] = cam.toScreen(d.x, d.y, 0);
+            ctx.drawImage(pixToCanvas(head.pix), Math.round(sx) - pole.ax + 2, Math.round(sy) - pole.ay + 1);
+            drawCalls++;
+          }
+        }
+      }
+    }
+    // 剩余动态（超出带范围）
+    while (dynIdx < dyn.length) { const d = dyn[dynIdx++]; if (d.kind === 0 && d.pose) { this.drawVehicle(ctx, cam, d.pose, sim, blink, war); drawCalls++; } }
+    const bandMs = this.mark(); if (bandMs > this.stats.max.band) this.stats.max.band = bandMs;
+    this.stats.texMs = texMs; this.stats.bandMs = bandMs;
+    // ---- 目标光柱、弹着预警（地面层之上的标记）
+    if (a.goal) fx.drawBeacon(ctx, cam, a.goal.x, a.goal.y, sim.time, war ? '#ffd64f' : '#5ae6ff', war ? [255, 214, 79] : [90, 230, 255]);
+    for (const sh of a.shells) fx.drawShellMarker(ctx, cam, sh.x, sh.y, sh.frac);
+    // ---- 叠加层
     if (flags.lidar) {
       for (let i = 0; i < RAYS; i++) {
-        const d = sim.lidar[2 * i]; const veh = sim.lidar[2 * i + 1] > 0.5;
+        const dd = sim.lidar[2 * i]; const veh = sim.lidar[2 * i + 1] > 0.5;
         const ang = ego.heading + (i / RAYS) * Math.PI * 2;
-        const [x1, y1] = cam.toScreen(ego.x + Math.cos(ang) * d, ego.y + Math.sin(ang) * d, 0.8);
+        const [x1, y1] = cam.toScreen(ego.x + Math.cos(ang) * dd, ego.y + Math.sin(ang) * dd, 0.8);
         const [x0, y0] = cam.toScreen(ego.x, ego.y, 0.8);
-        ctx.strokeStyle = veh ? 'rgba(255,96,80,0.55)' : 'rgba(230,230,220,0.28)';
+        ctx.strokeStyle = veh ? 'rgba(255,96,80,0.5)' : 'rgba(230,230,220,0.25)';
         ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(Math.round(x0) + 0.5, Math.round(y0) + 0.5); ctx.lineTo(Math.round(x1) + 0.5, Math.round(y1) + 0.5); ctx.stroke();
-        ctx.fillStyle = veh ? '#ff6a50' : '#e8e8dc';
-        ctx.fillRect(Math.round(x1) - 1, Math.round(y1) - 1, 2, 2);
+        if (veh) { ctx.fillStyle = '#ff6a50'; ctx.fillRect(Math.round(x1) - 1, Math.round(y1) - 1, 2, 2); }
       }
+      drawCalls += RAYS;
     }
     if (flags.npcPaths) {
       ctx.strokeStyle = 'rgba(170,140,255,0.45)';
@@ -162,7 +343,7 @@ export class Renderer {
       for (let i = 1; i < sim.npcPaths.length; i++) {
         const p = sim.npcPaths[i];
         ctx.beginPath();
-        for (let k = 0; k < p.xs.length; k += 2) { const [x, y] = cam.toScreen(p.xs[k], p.ys[k], 0.2); if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+        for (let q = 0; q < p.xs.length; q++) { const [x, y] = cam.toScreen(p.xs[q], p.ys[q], 0.2); if (q === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
         ctx.stroke();
       }
     }
@@ -171,18 +352,20 @@ export class Renderer {
       ctx.strokeStyle = 'rgba(90,230,255,0.85)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let k = 0; k < p.xs.length; k++) { const [x, y] = cam.toScreen(p.xs[k], p.ys[k], 0.3); if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+      for (let q = 0; q < p.xs.length; q++) { const [x, y] = cam.toScreen(p.xs[q], p.ys[q], 0.3); if (q === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
       ctx.stroke();
     }
     if (flags.markers) {
       const seen = new Set<number>();
-      for (const c of chunks) {
-        for (const id of tileOf(c.i, c.j).junctionIds) {
+      for (const ch of chunks) {
+        const tex = this.textures.get(`${wrap(ch.i)},${wrap(ch.j)},${cam.S >= 4 ? 6 : cam.S >= 3 ? 4 : 3},${war ? 1 : 0}`);
+        if (!tex) continue;
+        for (const id of tex.junctionIds) {
           if (seen.has(id)) continue;
           seen.add(id);
           const j = world.junction(id);
           if (!j) continue;
-          const [x, y] = cam.toScreen(j.x + (c.i - wrap(c.i)) * CHUNK, j.y + (c.j - wrap(c.j)) * CHUNK, 0.1);
+          const [x, y] = cam.toScreen(j.x + (ch.i - wrap(ch.i)) * CHUNK, j.y + (ch.j - wrap(ch.j)) * CHUNK, 0.1);
           const st = j.signalized ? world.signalState(j, j.entries[0], sim.time) : -1;
           ctx.fillStyle = st < 0 ? 'rgba(255,255,255,0.7)' : st === 0 ? '#5ce08a' : st === 1 ? '#f4d040' : '#f04a44';
           ctx.fillRect(Math.round(x) - 2, Math.round(y) - 1, 5, 3);
@@ -190,25 +373,24 @@ export class Renderer {
         }
       }
     }
-    // 主车指示箭头（在车顶上方轻微跳动）
-    {
-      const pose = poses.find((p) => p.vehicle === ego);
-      if (pose) {
-        const [x, y] = cam.toScreen(pose.x, pose.y, 2.6);
-        const bob = Math.round(Math.sin(sim.time * 5) * 2);
-        // 车顶上方的跳动箭头 + 车底高亮环
-        const gx = Math.round(x); const gy = Math.round(y);
-        ctx.fillStyle = '#161824';
-        ctx.fillRect(gx - 4, gy - 7 + bob, 9, 2); ctx.fillRect(gx - 3, gy - 5 + bob, 7, 2); ctx.fillRect(gx - 2, gy - 3 + bob, 5, 2); ctx.fillRect(gx - 1, gy - 1 + bob, 3, 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(gx - 3, gy - 6 + bob, 7, 1); ctx.fillRect(gx - 2, gy - 5 + bob, 5, 1); ctx.fillRect(gx - 1, gy - 4 + bob, 3, 1); ctx.fillRect(gx, gy - 3 + bob, 1, 1);
-        const [rx, ry] = cam.toScreen(pose.x, pose.y, 0);
-        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.ellipse(rx, ry, 7, 3.5, 0, 0, Math.PI * 2); ctx.stroke();
-      }
+    // ---- 烟雾 / 火焰 / 爆炸
+    fx.drawAir(ctx, cam, sim.time);
+    // ---- 主车标记
+    if (egoPose) {
+      const [x, y] = cam.toScreen(egoPose.x, egoPose.y, 2.6);
+      const bob = Math.round(Math.sin(sim.time * 5) * 2);
+      const gx = Math.round(x); const gy = Math.round(y);
+      const u = Math.max(1, Math.round(cam.S / 3));
+      ctx.fillStyle = '#161824';
+      ctx.fillRect(gx - 4 * u, gy - 7 * u + bob, 9 * u, 2 * u); ctx.fillRect(gx - 3 * u, gy - 5 * u + bob, 7 * u, 2 * u); ctx.fillRect(gx - 2 * u, gy - 3 * u + bob, 5 * u, 2 * u); ctx.fillRect(gx - u, gy - u + bob, 3 * u, 2 * u);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(gx - 3 * u, gy - 6 * u + bob, 7 * u, u); ctx.fillRect(gx - 2 * u, gy - 5 * u + bob, 5 * u, u); ctx.fillRect(gx - u, gy - 4 * u + bob, 3 * u, u); ctx.fillRect(gx, gy - 3 * u + bob, u, u);
+      const [rx, ry] = cam.toScreen(egoPose.x, egoPose.y, 0);
+      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.ellipse(rx, ry, 7 * u, 3.5 * u, 0, 0, Math.PI * 2); ctx.stroke();
     }
-    // 事件闪烁
+    // ---- 事件闪烁
     for (let i = this.flashes.length - 1; i >= 0; i--) {
       const f = this.flashes[i];
       const age = sim.time - f.t;
@@ -218,27 +400,48 @@ export class Renderer {
       ctx.strokeStyle = f.color;
       ctx.globalAlpha = 1 - age / 1.2;
       ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.5, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(x, y, r, r * cam.k, 0, 0, Math.PI * 2); ctx.stroke();
       ctx.globalAlpha = 1;
     }
-    void alpha;
+    if (a.damageFlash > 0.01) {
+      ctx.fillStyle = `rgba(255,40,30,${Math.min(0.45, a.damageFlash * 0.45)})`;
+      ctx.fillRect(0, 0, cam.w, cam.h);
+    }
+    const otherMs = this.mark(); if (otherMs > this.stats.max.other) this.stats.max.other = otherMs;
+    this.stats.otherMs = otherMs;
+    this.stats.drawCalls = drawCalls;
   }
 
-  /** 车灯：前灯（白黄）、尾灯（红，刹车时更亮）、转向灯（闪烁橙） */
-  private drawLights(ctx: CanvasRenderingContext2D, cam: Camera, pose: VehiclePose, sim: Sim, blink: boolean): void {
+  private drawSprite(ctx: CanvasRenderingContext2D, sp: Sprite, sx: number, sy: number, egoDepth: number, depth: number, ex: number, ey: number): void {
+    const dx = Math.round(sx) - sp.ax; const dy = Math.round(sy) - sp.ay;
+    let alpha = 1;
+    if (!Number.isNaN(egoDepth) && depth > egoDepth + 0.5 && ex >= dx - 2 && ex <= dx + sp.pix.w + 2 && ey >= dy - 2 && ey <= dy + sp.pix.h + 2) alpha = 0.42;
+    if (alpha < 1) ctx.globalAlpha = alpha;
+    ctx.drawImage(pixToCanvas(sp.pix), dx, dy);
+    if (alpha < 1) ctx.globalAlpha = 1;
+  }
+
+  private drawVehicle(ctx: CanvasRenderingContext2D, cam: Camera, pose: VehiclePose, sim: Sim, blink: boolean, war: boolean): void {
     const v = pose.vehicle;
+    const sp = vehicleSprite(v.spec, v.colorIdx, pose.heading, { S: cam.S, yaw: cam.yaw, k: cam.k }, war);
+    ctx.drawImage(pixToCanvas(sp.pix), Math.round(cam.toScreen(pose.x, pose.y, 0)[0]) - sp.ax, Math.round(cam.toScreen(pose.x, pose.y, 0)[1]) - sp.ay);
+    // 车灯
     const f = [Math.cos(pose.heading), Math.sin(pose.heading)]; const r = [-f[1], f[0]];
     const hl = v.spec.len / 2; const hw = v.spec.wid / 2 - 0.25;
     const braking = v.accel < -0.8;
     const st = sim.states[sim.vehicles.indexOf(v)];
     const blinker = st ? st.blinker : 0;
-    const put = (a: number, b: number, color: string): void => {
-      const [x, y] = cam.toScreen(pose.x + f[0] * a + r[0] * b, pose.y + f[1] * a + r[1] * b, 0.75);
+    const put = (aa: number, bb: number, color: string): void => {
+      const [x, y] = cam.toScreen(pose.x + f[0] * aa + r[0] * bb, pose.y + f[1] * aa + r[1] * bb, 0.75);
       ctx.fillStyle = color;
       ctx.fillRect(Math.round(x), Math.round(y), 1, 1);
     };
-    put(hl, hw, '#fff2c0'); put(hl, -hw, '#fff2c0');
-    put(-hl, hw, braking ? '#ff3a30' : '#b0302a'); put(-hl, -hw, braking ? '#ff3a30' : '#b0302a');
-    if (blinker !== 0 && blink) { put(hl * 0.2, blinker === 1 ? -hw : hw, '#ffb040'); put(-hl * 0.6, blinker === 1 ? -hw : hw, '#ffb040'); }
+    if (cam.S >= 3) {
+      put(hl, hw, '#fff2c0'); put(hl, -hw, '#fff2c0');
+      put(-hl, hw, braking ? '#ff3a30' : '#b0302a'); put(-hl, -hw, braking ? '#ff3a30' : '#b0302a');
+      if (blinker !== 0 && blink) { put(hl * 0.2, blinker === 1 ? -hw : hw, '#ffb040'); put(-hl * 0.6, blinker === 1 ? -hw : hw, '#ffb040'); }
+    }
   }
 }
+
+export { heightScale };

@@ -40,7 +40,8 @@ function clampByte(v: number): number {
 export class Pix {
   readonly w: number;
   readonly h: number;
-  readonly data: Uint32Array;
+  /** 像素（ABGR 小端）。转入 canvas 后会被释放以减轻 GC 压力（见 pixToCanvas） */
+  data: Uint32Array;
   constructor(w: number, h: number, fill = 0) {
     this.w = w; this.h = h;
     this.data = new Uint32Array(w * h);
@@ -100,6 +101,31 @@ export class Pix {
   /** 半透明多边形（阴影） */
   fillPolyBlend(pts: ArrayLike<number>, c: PixColor): void {
     this.fillPolyImpl(pts, c, true);
+  }
+
+  /** 任意简单多边形填充（扫描线 + 偶奇规则，可凹多边形），可选半透明 */
+  fillPolyScan(pts: ArrayLike<number>, c: PixColor, blend = false): void {
+    const n = pts.length / 2;
+    if (n < 3) return;
+    let y0 = Infinity; let y1 = -Infinity;
+    for (let i = 0; i < n; i++) { const y = pts[2 * i + 1]; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    const ya = Math.max(0, Math.floor(y0)); const yb = Math.min(this.h - 1, Math.ceil(y1));
+    const xs: number[] = [];
+    for (let py = ya; py <= yb; py++) {
+      const cy = py + 0.5;
+      xs.length = 0;
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        const ay = pts[2 * i + 1]; const by = pts[2 * j + 1];
+        if ((ay <= cy && by > cy) || (by <= cy && ay > cy)) xs.push(pts[2 * i] + ((cy - ay) / (by - ay)) * (pts[2 * j] - pts[2 * i]));
+      }
+      if (xs.length < 2) continue;
+      xs.sort((a, b) => a - b);
+      for (let q = 0; q + 1 < xs.length; q += 2) {
+        const xa = Math.max(0, Math.round(xs[q])); const xb = Math.min(this.w - 1, Math.round(xs[q + 1]) - 1);
+        if (blend) this.hlineBlend(xa, xb, py, c); else this.hline(xa, xb, py, c);
+      }
+    }
   }
 
   private fillPolyImpl(pts: ArrayLike<number>, c: PixColor, blend: boolean): void {

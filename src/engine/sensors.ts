@@ -11,7 +11,7 @@ import { clamp } from './math.ts';
 export const RAYS = 24;
 export const RANGE = 40;
 export const LOOKAHEAD = [5, 10, 18] as const;
-export const OBS_DIM = RAYS * 2 + 15 + 3; // 66
+export const OBS_DIM = RAYS * 2 + 15 + 3 + 2; // 68
 
 /** 射线与带朝向矩形（车辆）的最近交点距离；无交点返回 Infinity */
 export function rayObb(ox: number, oy: number, dx: number, dy: number, v: Vehicle): number {
@@ -74,7 +74,7 @@ const pBuf = { x: 0, y: 0 };
 export function observe(
   world: World, ego: Vehicle, others: Vehicle[], path: Path, info: RouteInfo,
   prevSteer: number, prevAccel: number, signal: number, out: Float32Array,
-  hits?: Float32Array, ruleStop = -1, ruleYield = false,
+  hits?: Float32Array, ruleStop = -1, ruleYield = false, threatUrgency = 0, threatDist = 1,
 ): Float32Array {
   for (let i = 0; i < RAYS; i++) {
     const ang = ego.heading + (i / RAYS) * Math.PI * 2;
@@ -107,6 +107,9 @@ export function observe(
   out[k++] = ruleStop >= 0 ? 1 : 0;
   out[k++] = ruleStop >= 0 ? clamp(ruleStop / RANGE, 0, 1) : 1;
   out[k++] = ruleYield ? 1 : 0;
+  // 战争之城：前方弹着威胁（紧急度 0..1）与到弹着点的距离（沿路径）
+  out[k++] = threatUrgency;
+  out[k++] = threatDist;
   return out;
 }
 
@@ -115,6 +118,6 @@ export const OBS_NAMES: string[] = (() => {
   for (let i = 0; i < RAYS; i++) { n.push(`射线${i}车辆`); n.push(`射线${i}静态`); }
   n.push('路径5m前', '路径5m右', '路径10m前', '路径10m右', '路径18m前', '路径18m右');
   n.push('车速', '上次转向', '上次加减速', '绿灯', '黄灯', '红灯', '路口距离', '限速', '在路口内');
-  n.push('规则需停车', '规则停车距离', '规则让行');
+  n.push('规则需停车', '规则停车距离', '规则让行', '弹着威胁', '弹着距离');
   return n;
 })();
