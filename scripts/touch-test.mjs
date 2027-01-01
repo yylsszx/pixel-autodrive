@@ -108,7 +108,9 @@ await sleep(900);
 // 5) 双击 → 回到跟随
 s0 = await state();
 check('双击前处于非跟随', s0.follow === false);
-for (let i = 0; i < 2; i++) { await touch('touchStart', [[195, 420]]); await sleep(40); await touch('touchEnd', []); await sleep(120); }
+// 轻点：按下 / 抬起不等待上一条 CDP 命令返回（主线程繁忙时处理一条命令可能要几百毫秒，顺序 await 会把一次轻点拉成长按）；
+// CDP 按发送顺序处理，两条命令的事件时间戳仍相隔约 40 ms
+for (let i = 0; i < 2; i++) { const down = touch('touchStart', [[195, 420]]); await sleep(40); const up = touch('touchEnd', []); await Promise.all([down, up]); await sleep(120); }
 await sleep(100);
 s1 = await state();
 check('双击回到跟随', s1.follow === true);
