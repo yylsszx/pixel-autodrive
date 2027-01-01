@@ -5,6 +5,8 @@ import { Mlp } from '../engine/nn.ts';
 import { Rng } from '../engine/rng.ts';
 import { rollout, newPolicy, type Sample } from './rollout.ts';
 import type { PolicyMetrics, NpcEval } from './trainer.ts';
+import { newPdp, type StackPlain, type AvStack, netFromPlain } from '../engine/av/stack.ts';
+import type { StackSample } from '../engine/sim.ts';
 
 export interface PerSeed { seed: number; reward: number; distance: number; clean: boolean; egoCollisions: number; redLights: number; nearMisses: number; doneReason: string; recoveries: number }
 
@@ -65,6 +67,49 @@ export class WorkerCore {
       for (const seed of seeds) out.push(...rollout(this.world, this.city, seed, null, { record: true, npcGenomes, war: this.warFor(seed, warMix) }).samples);
     }
     return out;
+  }
+
+  // ---- ADS 风格全栈（GOD 大网 → PDP）
+  private stackScratch!: AvStack;
+  private stackKey = '';
+
+  private stackFor(god: StackPlain['god'], pdpTheta: Float32Array | null): AvStack {
+    // GOD 只在参数变化时重建（按第一层首行做廉价指纹），PDP 每次只覆盖参数向量
+    const fp = god.sizes.join(',') + '|' + (god.w[0] as number[]).slice(0, 8).map((v) => v.toFixed(5)).join(',');
+    if (!this.stackScratch || fp !== this.stackKey) { this.stackScratch = { god: netFromPlain(god), pdp: newPdp(this.rng) }; this.stackKey = fp; }
+    if (pdpTheta) this.stackScratch.pdp.loadVector(pdpTheta);
+    return this.stackScratch;
+  }
+
+  /** 采集全栈样本：给出 stack 时由全栈驾驶（DAgger），否则教师驾驶录制 */
+  collectStack(seeds: number[], npcGenomes: Float32Array[], warMix: number, stack?: { god: StackPlain['god']; pdpTheta: Float32Array }): StackSample[] {
+    const out: StackSample[] = [];
+    const av = stack ? this.stackFor(stack.god, stack.pdpTheta) : null;
+    for (const seed of seeds) out.push(...rollout(this.world, this.city, seed, av ? av.pdp : null, { npcGenomes, war: this.warFor(seed, warMix), stack: av, recordStack: !av, dagger: !!av }).stackSamples);
+    return out;
+  }
+
+  /** 每个候选 PDP 参数向量在同一组种子上的平均回报（GOD 固定） */
+  evalStackPdp(thetas: Float32Array[], god: StackPlain['god'], seeds: number[], npcGenomes: Float32Array[], warMix = 0): number[] {
+    const out = new Array<number>(thetas.length).fill(0);
+    for (let k = 0; k < thetas.length; k++) {
+      const av = this.stackFor(god, thetas[k]);
+      let s = 0;
+      for (const seed of seeds) s += rollout(this.world, this.city, seed, av.pdp, { npcGenomes, war: this.warFor(seed, warMix), stack: av }).reward;
+      out[k] = s / Math.max(1, seeds.length);
+    }
+    return out;
+  }
+
+  /** 全栈指标测量：pdpTheta 为 null 时用教师 */
+  measureStack(god: StackPlain['god'] | null, pdpTheta: Float32Array | null, seeds: number[], npcGenomes: Float32Array[], warMix = 0): { metrics: PolicyMetrics; perSeed: PerSeed[] } {
+    const av = god && pdpTheta ? this.stackFor(god, pdpTheta) : null;
+    const perSeed: PerSeed[] = [];
+    for (const seed of seeds) {
+      const r = rollout(this.world, this.city, seed, av ? av.pdp : null, { npcGenomes, war: this.warFor(seed, warMix), stack: av });
+      perSeed.push({ seed, reward: r.reward, distance: r.distance, clean: r.recoveries === 0, egoCollisions: r.egoCollisions, redLights: r.redLights, nearMisses: r.nearMisses, doneReason: r.doneReason, recoveries: r.recoveries });
+    }
+    return { metrics: summarize(perSeed), perSeed };
   }
 
   /** 指标测量：theta 为 null 时用教师；返回汇总与逐回合明细（便于多 Worker 合并） */

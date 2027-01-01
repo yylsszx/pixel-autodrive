@@ -6,6 +6,8 @@ import { RewardTracker, type RewardWeights } from '../engine/reward.ts';
 import { observe, OBS_DIM } from '../engine/sensors.ts';
 import { Mlp } from '../engine/nn.ts';
 import type { Rng } from '../engine/rng.ts';
+import type { AvStack } from '../engine/av/stack.ts';
+import type { StackSample } from '../engine/sim.ts';
 
 export interface RolloutOptions {
   horizon?: number;
@@ -18,6 +20,10 @@ export interface RolloutOptions {
   dagger?: boolean;
   /** 战争之城模式 */
   war?: boolean;
+  /** ADS 风格全栈（策略模式下由 GOD → PDP 驾驶） */
+  stack?: AvStack | null;
+  /** 教师驾驶时记录全栈训练样本 */
+  recordStack?: boolean;
 }
 
 export interface Sample { obs: Float32Array; act: Float32Array; }
@@ -44,11 +50,13 @@ export interface RolloutResult {
   /** 连续驾驶：就地恢复次数（碰撞 / 闯灯 / 撞静态物 / 卡死 / 被弹着）与完成的任务轮数 */
   recoveries: number;
   missions: number;
+  /** 全栈训练样本（recordStack / dagger + stack 时） */
+  stackSamples: StackSample[];
 }
 
 /** 运行一个回合。policy 为 null 时用脚本教师驾驶 */
 export function rollout(world: World, city: City, seed: number, policy: Mlp | null, opts: RolloutOptions = {}): RolloutResult {
-  const cfg: SimConfig = { city, episodeSeed: seed, egoMode: policy ? 'policy' : 'script', policy, world, npcCount: opts.npcCount ?? 12, horizon: opts.horizon ?? 60, npcGenomes: opts.npcGenomes, dagger: opts.dagger === true, war: opts.war === true };
+  const cfg: SimConfig = { city, episodeSeed: seed, egoMode: policy ? 'policy' : 'script', policy, world, npcCount: opts.npcCount ?? 12, horizon: opts.horizon ?? 60, npcGenomes: opts.npcGenomes, dagger: opts.dagger === true, war: opts.war === true, stack: opts.stack ?? null, recordStack: opts.recordStack === true || (opts.dagger === true && !!opts.stack) };
   const sim = new Sim(cfg);
   const tracker = new RewardTracker(opts.weights);
   const samples: Sample[] = [];
@@ -83,6 +91,7 @@ export function rollout(world: World, city: City, seed: number, policy: Mlp | nu
     egoCollisions: m.egoCollisions, redLights: m.redLights, hitStatic: m.hitStatic, nearMisses: m.nearMisses, offRoadTicks: m.offRoadTicks,
     doneReason: sim.doneReason, samples, egoHardBrakes: m.hardBrakeTicks, npcCollisions: m.collisions - m.egoCollisions, npcRedLights: m.npcRedLights, npcFaultEgoCollisions,
     recoveries: m.recoveries, missions: m.missions,
+    stackSamples: sim.stackSamples,
   };
 }
 

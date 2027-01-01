@@ -10,7 +10,9 @@ import { Renderer, type OverlayFlags, type VehiclePose } from '../render/rendere
 import { clearSpriteCaches } from '../render/sprites.ts';
 import { Fx } from '../render/fx.ts';
 import { Trainer, type TrainProgress } from '../train/trainer.ts';
-import { BrowserEvaluator } from '../train/client.ts';
+import { BrowserEvaluator, BrowserStackEvaluator } from '../train/client.ts';
+import { StackTrainer } from '../train/stackTrainer.ts';
+import { stackFromPlain, type AvStack, type StackPlain } from '../engine/av/stack.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -32,13 +34,17 @@ export class App {
   readonly fx = new Fx();
   mode: EgoMode = 'script';
   policy: Mlp | null = null;
+  /** ADS 风格全栈（GOD 大网 → PDP）：加载后「策略」模式改用全栈驾驶 */
+  stack: AvStack | null = null;
+  private stackTrainer: StackTrainer | null = null;
+  private stackEvaluator: BrowserStackEvaluator | null = null;
   war = false;
   speed = 1;
   paused = false;
   episodeSeed = 1000;
   citySeed = 1;
   resMode: 'sharp' | 'pixel' = 'sharp';
-  readonly overlays: OverlayFlags = { lidar: true, path: true, npcPaths: false, markers: true, perception: true };
+  readonly overlays: OverlayFlags = { lidar: true, path: true, npcPaths: false, markers: true, perception: true, god: true };
   private keys = new Set<string>();
   private acc = 0;
   private lastT = 0;
@@ -91,7 +97,7 @@ export class App {
   }
 
   private makeSim(): Sim {
-    const sim = new Sim({ city: this.city, episodeSeed: this.episodeSeed, egoMode: this.mode, policy: this.policy, world: this.world, npcCount: 12, horizon: 1e9, war: this.war }); // 连续驾驶：不设回合时长，失误就地恢复
+    const sim = new Sim({ city: this.city, episodeSeed: this.episodeSeed, egoMode: this.mode, policy: this.stack ? this.stack.pdp : this.policy, stack: this.stack, world: this.world, npcCount: 12, horizon: 1e9, war: this.war }); // 连续驾驶：不设回合时长，失误就地恢复
     this.tracker = new RewardTracker();
     this.acc = 0;
 
@@ -177,9 +183,13 @@ export class App {
     on('btn-train-close', () => $('train-panel').classList.add('hidden'));
     on('btn-bc', () => void this.getTrainer().runBC({ episodes: 24, warMix: 0.5 }));
     on('btn-es', () => void this.getTrainer().runES({ generations: 10, population: 24, seedsPerCand: 3, npcEvery: 2, warMix: 0.5 }));
+    on('btn-stack', () => void this.runStackTraining());
     on('btn-eval', () => void this.getTrainer().evaluate(undefined, 0.5).then((r) => this.toast(`教师 ${r.teacher.reward.toFixed(0)} vs 策略 ${r.policy.reward.toFixed(0)}`)));
     on('btn-stop', () => this.trainer?.stop());
-    on('btn-use', () => { if (this.trainer && this.trainer.hasPolicy) { this.policy = this.trainer.policy(); this.toast('已把训练出的策略用于主车'); ($('btn-policy') as HTMLButtonElement).disabled = false; this.setMode('policy'); } });
+    on('btn-use', () => {
+      if (this.stackTrainer && this.stackTrainer.bestTheta) { this.applyStack(this.stackTrainer.stack); this.toast('已把训练出的全栈（GOD → PDP）用于主车'); this.setMode('policy'); return; }
+      if (this.trainer && this.trainer.hasPolicy) { this.policy = this.trainer.policy(); this.stack = null; this.sim.cfg.stack = null; this.toast('已把训练出的策略用于主车'); ($('btn-policy') as HTMLButtonElement).disabled = false; this.setMode('policy'); }
+    });
     on('btn-export', () => {
       if (!this.trainer) return;
       const blob = new Blob([this.trainer.exportWeights()], { type: 'application/json' });
@@ -301,7 +311,38 @@ export class App {
     g.fillText(hi.toFixed(0), 4, 10); g.fillText(lo.toFixed(0), 4, c.height - 4);
   }
 
+  /** 应用全栈权重：当前仿真实例立即切换（不重开行程） */
+  private applyStack(st: AvStack): void {
+    this.stack = st;
+    this.sim.cfg.stack = st; this.sim.cfg.policy = st.pdp;
+    ($('btn-policy') as HTMLButtonElement).disabled = false;
+    $('btn-policy').title = 'ADS 风格全栈驾驶：GOD 大网感知 → PDP 轨迹规划（已加载训练权重）';
+  }
+
+  /** 浏览器内训练全栈：GOD 大网监督 → PDP 行为克隆 + DAgger（约 3–5 分钟，Worker 池并行） */
+  private async runStackTraining(): Promise<void> {
+    if (!this.stackTrainer) {
+      if (!this.evaluator) this.getTrainer();
+      this.stackEvaluator = new BrowserStackEvaluator(this.evaluator!);
+      this.stackTrainer = new StackTrainer(this.stackEvaluator, 2027, 8);
+      this.stackTrainer.onChange((p) => { this.lastProgress = p; this.updateTrainPanel(); });
+    }
+    if (this.stackTrainer.running) return;
+    await this.stackTrainer.trainGod({ godEpisodes: 32, godValEpisodes: 4, godEpochs: 4, warMix: 0.5 });
+    await this.stackTrainer.trainPdp({ godEpisodes: 32, daggerRounds: 2, daggerEpisodes: 12, epochs: 12, warMix: 0.5 });
+    this.applyStack(this.stackTrainer.stack);
+    this.toast('全栈训练完成：已用于主车');
+  }
+
   private async loadWeights(): Promise<void> {
+    try {
+      const rs = await fetch(`${import.meta.env.BASE_URL}weights/ego_stack.json`, { cache: 'no-cache' });
+      if (rs.ok) {
+        const st = stackFromPlain((await rs.json()) as StackPlain);
+        this.applyStack(st);
+        this.toast('已加载训练好的全栈权重（GOD 大网 → PDP）');
+      }
+    } catch { /* 没有全栈权重文件 */ }
     try {
       const r = await fetch(`${import.meta.env.BASE_URL}weights/ego_policy.json`, { cache: 'no-cache' });
       if (!r.ok) return;
@@ -311,7 +352,7 @@ export class App {
         this.policy = this.trainer!.policy();
         ($('btn-policy') as HTMLButtonElement).disabled = false;
         $('btn-policy').title = '神经网络策略驾驶（已加载训练权重）';
-        this.toast('已加载训练好的策略权重');
+        this.toast(this.stack ? '已加载权重：全栈 GOD → PDP（「全栈」模式）与 68 维策略' : '已加载训练好的策略权重');
       }
     } catch {
       // 没有预训练权重：策略按钮保持禁用
@@ -347,11 +388,11 @@ export class App {
   }
 
   setMode(m: EgoMode): void {
-    if (m === 'policy' && !this.policy) { this.toast('尚无策略权重：先训练或导入'); return; }
+    if (m === 'policy' && !this.policy && !this.stack) { this.toast('尚无策略权重：先训练或导入'); return; }
     this.mode = m;
     this.sim.cfg.egoMode = m;
     $('mode-seg').querySelectorAll('button').forEach((b) => b.classList.toggle('active', (b as HTMLElement).dataset.mode === m));
-    $('mode').textContent = m === 'script' ? '教师' : m === 'policy' ? '策略' : '手动';
+    $('mode').textContent = m === 'script' ? '教师' : m === 'policy' ? (this.stack ? '全栈' : '策略') : '手动';
     document.body.classList.toggle('manual', m === 'manual');
     if (m === 'manual') document.body.classList.remove('menu-open');
   }
@@ -374,7 +415,7 @@ export class App {
       else if (k === '1') this.setSpeed(1);
       else if (k === '2') this.setSpeed(2);
       else if (k === '3') this.setSpeed(4);
-      else if (k === 'm') this.setMode(this.mode === 'script' ? (this.policy ? 'policy' : 'manual') : this.mode === 'policy' ? 'manual' : 'script');
+      else if (k === 'm') this.setMode(this.mode === 'script' ? (this.policy || this.stack ? 'policy' : 'manual') : this.mode === 'policy' ? 'manual' : 'script');
       else if (k === 'n') this.nextEpisode();
       else if (k === 'r') this.resetEpisode();
       else if (k === '+' || k === '=') this.setZoom(this.cam.S + 1);

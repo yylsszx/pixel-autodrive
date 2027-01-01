@@ -8,9 +8,10 @@ import { bakeChunk, chunkStatics, spriteForFallback, pixToCanvas, BAND, type Chu
 import { vehicleSprite, signalPoleSprite, signalHeadSprite, setBuildingYawSteps, type Sprite } from './sprites.ts';
 
 import { RAYS } from '../engine/sensors.ts';
+import { GOD_CFG, GOD_OFF, PDP_STATIONS } from '../engine/av/stack.ts';
 import type { Fx } from './fx.ts';
 
-export interface OverlayFlags { lidar: boolean; path: boolean; npcPaths: boolean; markers: boolean; perception: boolean; }
+export interface OverlayFlags { lidar: boolean; path: boolean; npcPaths: boolean; markers: boolean; perception: boolean; god: boolean; }
 
 /** 渲染用的车辆位姿（可插值） */
 export interface VehiclePose { x: number; y: number; heading: number; vehicle: import('../engine/vehicle.ts').Vehicle; }
@@ -412,6 +413,51 @@ export class Renderer {
           ctx.fillText(`${Math.round(d.dist)}m${d.blinker ? (d.blinker === 1 ? '◀' : '▶') : ''}`, Math.round(px + r + 2), Math.round(py));
         }
       }
+    }
+    // ---- ADS 风格全栈叠加（策略 + 全栈模式）：GOD 占用栅格、道路结构预测、红绿灯识别、PDP 轨迹
+    if (flags.god && sim.cfg.stack && sim.cfg.egoMode === 'policy' && sim.stackBuf.godOut[0] !== 0) {
+      const g = sim.stackBuf.godOut;
+      const fx = Math.cos(ego.heading); const fy = Math.sin(ego.heading);
+      const C = GOD_CFG.cell; const cols = GOD_CFG.gridCols;
+      // 占用栅格：静态物（橙）/ 车辆（黄），概率 > 0.5 的格子
+      for (let r = 0; r < GOD_CFG.gridRows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const ps = g[GOD_OFF.occStatic + r * cols + c]; const pv = g[GOD_OFF.occVehicle + r * cols + c];
+          if (ps < 0.5 && pv < 0.5) continue;
+          const s0 = r * C; const s1 = s0 + C; const l0 = (c - cols / 2) * C; const l1 = l0 + C;
+          ctx.fillStyle = pv >= 0.5 ? 'rgba(255,214,79,0.55)' : 'rgba(255,120,60,0.32)';
+          ctx.beginPath();
+          for (const [ss, ll] of [[s0, l0], [s1, l0], [s1, l1], [s0, l1]] as const) { const [px, py] = cam.toScreen(ego.x + fx * ss - fy * ll, ego.y + fy * ss + fx * ll, 0.1); if (ss === s0 && ll === l0) ctx.moveTo(px, py); else ctx.lineTo(px, py); }
+          ctx.closePath(); ctx.fill();
+        }
+        drawCalls++;
+      }
+      // 道路结构：GOD 预测的前方通道（品红虚线）
+      ctx.strokeStyle = 'rgba(255,90,255,0.9)'; ctx.lineWidth = Math.max(1, Math.round(cam.S / 3)); ctx.setLineDash([Math.round(cam.S), Math.round(cam.S)]);
+      ctx.beginPath();
+      for (let i = 0; i < GOD_CFG.laneN; i++) { const ss = (i + 1) * GOD_CFG.laneStep; const ll = g[GOD_OFF.road + i] * GOD_CFG.laneScale; const [px, py] = cam.toScreen(ego.x + fx * ss - fy * ll, ego.y + fy * ss + fx * ll, 0.15); if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); }
+      ctx.stroke(); ctx.setLineDash([]);
+      // PDP 轨迹：站点连线（青）+ 站点方块
+      if (sim.pdpTraj.length > 0) {
+        ctx.strokeStyle = '#5ae6ff'; ctx.lineWidth = Math.max(1, Math.round(cam.S / 2.5));
+        ctx.beginPath();
+        sim.pdpTraj.forEach((p, i) => { const [px, py] = cam.toScreen(p.x, p.y, 0.2); if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
+        ctx.stroke();
+        ctx.fillStyle = '#5ae6ff';
+        for (const p of sim.pdpTraj) { const [px, py] = cam.toScreen(p.x, p.y, 0.2); ctx.fillRect(Math.round(px) - 1, Math.round(py) - 1, 3, 3); }
+      }
+      // 红绿灯识别与停车线距离：在感知到的停车线附近标注
+      const li = g[GOD_OFF.light]; const lg = g[GOD_OFF.light + 1]; const ly = g[GOD_OFF.light + 2]; const lr = g[GOD_OFF.light + 3];
+      const best = Math.max(li, lg, ly, lr);
+      if (best > 0.5 && li < best) {
+        const d = g[GOD_OFF.stopLine] * 48;
+        const col = lg === best ? '#5ce08a' : ly === best ? '#f4d040' : '#ff5a44';
+        const [px, py] = cam.toScreen(ego.x + fx * d, ego.y + fy * d, 1.2);
+        ctx.fillStyle = col; ctx.font = `${Math.max(8, Math.round(cam.S * 1.8))}px monospace`;
+        ctx.fillText(`${lg === best ? '绿' : ly === best ? '黄' : '红'} ${d.toFixed(0)}m`, Math.round(px) + 4, Math.round(py));
+      }
+      drawCalls += 4;
+      void PDP_STATIONS;
     }
     // ---- 烟雾 / 火焰 / 爆炸
     fx.drawAir(ctx, cam, sim.time);

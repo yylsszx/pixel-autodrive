@@ -1,5 +1,5 @@
 // 驾驶基准：教师 / 策略在固定种子上连续驾驶 T 秒的效率、准确性、安全指标，以及仿真吞吐。
-// 用法：node tools/bench-drive.ts [--secs 60] [--seeds 8] [--cities 1] [--war] [--policy] [--json] [--npcs 12]
+// 用法：node tools/bench-drive.ts [--secs 60] [--seeds 8] [--cities 1] [--war] [--policy|--stack] [--json] [--npcs 12]
 // --cities N：在 N 个不同城市（CityNet 种子 1…N）上各跑 --seeds 个回合，避免单一城市的信号相位“抽奖”影响结论
 import { City } from '../src/engine/citynn.ts';
 import { World } from '../src/engine/world.ts';
@@ -9,13 +9,19 @@ import { Mlp } from '../src/engine/nn.ts';
 import { CONTROL_EVERY } from '../src/engine/sim.ts';
 import { pathNearestS, pathPointAt } from '../src/engine/world.ts';
 import { readFileSync, existsSync } from 'node:fs';
+import { stackFromPlain, type AvStack, type StackPlain } from '../src/engine/av/stack.ts';
 
 const args = process.argv.slice(2);
 const arg = (name: string, def: number): number => { const i = args.indexOf('--' + name); return i >= 0 ? Number(args[i + 1]) : def; };
 const has = (name: string): boolean => args.includes('--' + name);
-const SECS = arg('secs', 60); const SEEDS = arg('seeds', 8); const CITIES = arg('cities', 1); const WAR = has('war'); const NPCS = arg('npcs', 12); const POLICY = has('policy'); const JSON_OUT = has('json');
+const SECS = arg('secs', 60); const SEEDS = arg('seeds', 8); const CITIES = arg('cities', 1); const WAR = has('war'); const NPCS = arg('npcs', 12); const POLICY = has('policy') || has('stack'); const STACK = has('stack'); const JSON_OUT = has('json');
 let policy: Mlp | null = null;
-if (POLICY) {
+let stack: AvStack | null = null;
+if (STACK) {
+  const p = 'public/weights/ego_stack.json';
+  if (existsSync(p)) { stack = stackFromPlain(JSON.parse(readFileSync(p, 'utf8')) as StackPlain); policy = stack.pdp; }
+  else { console.error('缺少 public/weights/ego_stack.json（先运行 npm run train -- --stage stack）'); process.exit(1); }
+} else if (POLICY) {
   const p = 'public/weights/ego_policy.json';
   if (existsSync(p)) { const w = JSON.parse(readFileSync(p, 'utf8')); policy = Mlp.fromPlain({ sizes: w.sizes, hidden: 'tanh', out: 'tanh', w: w.w, b: w.b }); }
 }
@@ -26,7 +32,7 @@ const t0 = performance.now(); let steps = 0; let buildMs = 0;
 for (let citySeed = 1; citySeed <= CITIES; citySeed++) {
 const tb = performance.now(); const city = new City(citySeed); const world = new World(city, 2000); buildMs += performance.now() - tb;
 for (let seed = 0; seed < SEEDS; seed++) {
-  const sim = new Sim({ city, episodeSeed: 7000 + seed, egoMode: POLICY && policy ? 'policy' : 'script', policy: POLICY ? policy : null, world, npcCount: NPCS, horizon: SECS, war: WAR });
+  const sim = new Sim({ city, episodeSeed: 7000 + seed, egoMode: POLICY && policy ? 'policy' : 'script', policy: POLICY ? policy : null, stack, world, npcCount: NPCS, horizon: SECS, war: WAR });
   const tr = new RewardTracker();
   let wasStopped = false; let prevS = 0; let lastDist = 0; let stuckT = 0;
   while (!sim.done) {
@@ -59,7 +65,7 @@ for (let seed = 0; seed < SEEDS; seed++) {
 const wall = (performance.now() - t0 - buildMs) / 1000; // 不含城市 / 世界构建时间
 const km = acc.dist / 1000;
 const out = {
-  mode: POLICY ? 'policy' : 'script', war: WAR, cities: CITIES, seeds: SEEDS, runs: CITIES * SEEDS, secs: SECS,
+  mode: STACK ? 'stack' : POLICY ? 'policy' : 'script', war: WAR, cities: CITIES, seeds: SEEDS, runs: CITIES * SEEDS, secs: SECS,
   avgSpeed_mps: acc.dist / (CITIES * SEEDS * SECS), distPerRun_m: acc.dist / (CITIES * SEEDS),
   movingFrac: acc.moving / (CITIES * SEEDS * SECS), stopsPerKm: acc.stops / km, stuckPerRun: acc.stuck / (CITIES * SEEDS),
   latRms_m: Math.sqrt(acc.latSq / Math.max(1, acc.latN)), latMean_m: acc.latN ? Math.sqrt(acc.latSq / acc.latN) : 0, stopMean_m: acc.stopSum / Math.max(1, acc.stopN), stopRms_m: Math.sqrt(acc.stopErrSq / Math.max(1, acc.stopN)),

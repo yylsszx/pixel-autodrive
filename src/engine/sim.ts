@@ -7,6 +7,7 @@ import { Vehicle, SPECS, NPC_KINDS, NPC_KIND_WEIGHTS, NPC_KINDS_WAR, NPC_KIND_WE
 import { Rng, hash32 } from './rng.ts';
 import { obbOverlap, type ObbCorners } from './math.ts';
 import { drive, buildRoute, newDriveState, traits, defaultGenome, teacherGenome, findEntry, laneOffset, reactiveAccel, type DriveState, type DriveContext, type RouteInfo, type Traits, type JunctionPlan } from './npc/driver.ts';
+import { GOD_IN, smoothPdp, godSensors, godLabels, godForward, pdpInput, decodeTrajectory, trackTrajectory, instinctAccel, newStackBuffers, teacherTrajectory, type AvStack, type StackBuffers, type TrajPoint } from './av/stack.ts';
 import { perceive, newPerception, type Perception, type TrackInfo } from './av/perceive.ts';
 import { observe, OBS_DIM, RAYS, castRay, type RayHit } from './sensors.ts';
 import type { Mlp } from './nn.ts';
@@ -36,7 +37,27 @@ export interface SimConfig {
   war?: boolean;
   /** 连续驾驶（默认开启）：碰撞 / 闯灯 / 卡死 / 被弹着只记事件并就地恢复继续行驶，不结束回合；到达 horizon 才结束 */
   continuous?: boolean;
+  /** ADS 风格全栈（GOD 大网 → PDP）：给出时策略模式改用全栈驾驶 */
+  stack?: AvStack | null;
+  /** 每个控制周期记录全栈训练样本（GOD 的传感器输入 / 自动标注标签、教师的轨迹标签） */
+  recordStack?: boolean;
   /** 主车生成点附近搜索的起点（默认城市中心） */
+}
+
+/** 全栈训练样本（每个控制周期一条） */
+export interface StackSample {
+  /** GOD 原始传感器输入（GOD_IN 维） */
+  godIn: Float32Array;
+  /** GOD 自动标注标签（GOD_OUT 维；无感知结果时为 null） */
+  godLabel: Float32Array | null;
+  /** 教师轨迹标签（PDP_OUT 维）：各站前向方向 + 允许车速 */
+  pdpAct: Float32Array;
+  /** 自车状态 [车速/30, 上次转向, 上次加速度/6] */
+  ego: Float32Array;
+  /** 导航 [目标前向, 目标右向, 限速/30] */
+  nav: Float32Array;
+  /** 弹着预警 [紧急度, 距离] */
+  threat: Float32Array;
 }
 
 export interface SimEvent {
@@ -112,6 +133,12 @@ export class Sim {
   private rayBuf: RayHit = { dist: 0, vehicle: false };
   prevSteer = 0;
   prevAccel = 0;
+  /** 全栈缓冲区：GOD 输入 / 输出 / 标签、PDP 输入 / 输出 / 标签 */
+  readonly stackBuf: StackBuffers = newStackBuffers();
+  /** recordStack 时每个控制周期追加一条全栈样本 */
+  readonly stackSamples: StackSample[] = [];
+  /** PDP 输出的轨迹（世界坐标，供叠加显示） */
+  pdpTraj: TrajPoint[] = [];
   manualSteer = 0;
   manualAccel = 0;
   readonly egoPath: Path = newPath();
@@ -539,6 +566,11 @@ export class Sim {
   /** 主车感知结果（渲染叠加 / 调试用） */
   get egoPerception(): Perception | null { return this.perceptions[0] ?? null; }
 
+  /** 主车是否允许倒车脱困（脚本模式，以及带本能安全网络的全栈模式）：顶住静态物 2 s 或楔住时直线倒车 1.8 s */
+  private get egoReverses(): boolean { return this.cfg.egoMode === 'script' || (this.cfg.egoMode === 'policy' && !!this.cfg.stack); }
+  /** 主车最近的撞静态物时刻（全栈模式：8 s 内 ≥3 次即视为顶在墙上，倒车脱困） */
+  private egoStaticHits: number[] = [];
+
   /** 推进一步物理步长 */
   step(): void {
     if (this.done) return;
@@ -549,10 +581,12 @@ export class Sim {
     if (this.controlTicks > 0) {
       for (let i = 0; i < this.vehicles.length; i++) {
         const v = this.vehicles[i];
-        if (v.backTimer > 0 && !(v.isEgo && this.cfg.egoMode !== 'script')) continue;
+        if (v.backTimer > 0 && !(v.isEgo && !this.egoReverses)) continue;
         const per = this.perceptions[i];
         const g = per ? reactiveAccel(v, per.objects) : null;
-        v.accelTarget = g !== null ? Math.min(v.plannedAccel, g) : v.plannedAccel;
+        // 主车在全栈模式下：本能安全网络 = GOD 占用栅格前向安全车速 ∩ 反应式避让
+        const gg = v.isEgo && this.cfg.stack && this.cfg.egoMode === 'policy' && this.controlTicks > 0 ? instinctAccel(v, this.stackBuf.godOut, g) : g;
+        v.accelTarget = gg !== null ? Math.min(v.plannedAccel, gg) : v.plannedAccel;
       }
     }
     this.metrics.distance += Math.hypot(this.ego.x - this.ego.px, this.ego.y - this.ego.py);
@@ -585,6 +619,7 @@ export class Sim {
     const egoCtx: DriveContext = { ...this.ctxBase(ego, this.perceptions[0] ?? newPerception(), this.teacher), rng: this.routeRng, goal: this.cfg.war ? this.checkpoint : null, threats: this.cfg.war ? this.shells : undefined };
     const prevPlan = this.egoState.plan;
     const prevUTurn = this.egoState.uTurn;
+    if (this.egoRecoverT > 0 && ego.backTimer > 0) this.egoRecoverT = 0;   // 待倒车脱困：跳过刹停阶段
     if (this.egoRecoverT > 0) {
       // 就地恢复：刹停、回正方向，期间不规划；停稳（且至少持续 0.3 s）后立即重新规划，最长 RECOVER_MAX 秒
       this.egoRecoverT -= CONTROL_DT;
@@ -604,6 +639,20 @@ export class Sim {
       const out = drive(egoCtx, this.egoState, this.egoPath, this.egoInfo);
       ego.steerTarget = out.steer;
       ego.plannedAccel = out.accel; ego.accelTarget = out.accel;
+      if (this.cfg.recordStack) this.recordStackSample();
+    } else if (this.cfg.egoMode === 'policy' && this.cfg.stack) {
+      // ---- ADS 风格全栈：GOD 大网（感知）→ PDP（预决策规划）→ 运动控制；规则教师只做紧急制动安全盾并提供 DAgger 标签
+      const t = drive(egoCtx, this.egoState, this.egoPath, this.egoInfo);
+      this.teacherAct[0] = t.steer / ego.spec.steerMax;
+      this.teacherAct[1] = this.egoState.desiredSpeed / V_DES_MAX * 2 - 1;
+      this.runStack();
+      ego.steerTarget = this.stackBuf.ctrl.steer;
+      let acc = this.stackBuf.ctrl.accel;
+      // 规则安全盾：教师紧急制动；或教师要求停车 / 让行（红灯、让行、停车线）而全栈仍想更快时，跟随教师的减速，避免缓慢滑过停车线
+      if (t.accel < -4 || ((this.egoState.stopGap >= 0 || this.egoState.yielding) && t.accel < acc)) acc = t.accel;
+      ego.plannedAccel = acc; ego.accelTarget = acc;
+      this.prevSteer = ego.steerTarget; this.prevAccel = acc;
+      if (this.cfg.recordStack) this.recordStackSample();
     } else {
       buildRoute(egoCtx, this.egoState, this.egoPath, this.egoInfo);
     }
@@ -613,7 +662,7 @@ export class Sim {
     if (this.egoInfo.junction && this.egoInfo.entry && this.egoInfo.junction.signalized && !this.egoInfo.inJunction) {
       this.egoSignal = this.world.signalState(this.egoInfo.junction, this.egoInfo.entry, this.time);
     }
-    if (this.cfg.egoMode === 'policy' && this.policy) {
+    if (this.cfg.egoMode === 'policy' && this.policy && !this.cfg.stack) {
       // 规则层：教师逻辑在当前状态给出的停车 / 让行要求（交通规则与路权），作为观测的一部分；
       // dagger 模式下同时记录教师的完整纠正动作
       const t = drive(egoCtx, this.egoState, this.egoPath, this.egoInfo);
@@ -640,11 +689,52 @@ export class Sim {
     }
     // 倒车让行期间覆盖驾驶决策：直线倒车
     for (const v of this.vehicles) {
-      if (v.backTimer > 0 && !(v.isEgo && this.cfg.egoMode !== 'script')) { v.plannedAccel = -2.5; v.accelTarget = -2.5; v.steerTarget = 0; }
+      if (v.backTimer > 0 && !(v.isEgo && !this.egoReverses)) { v.plannedAccel = -2.5; v.accelTarget = -2.5; v.steerTarget = 0; }
     }
     // 路面 / 事件
     this.updateEgoStatus();
     this.checkSignals();
+  }
+
+  /** 摄像头看到的前方信号灯：感知到信号路口且在停车线前 → {到停车线距离, 颜色}；否则 null */
+  private lightView(): { dist: number; signal: number } | null {
+    const jv = this.perceptions[0]?.junction;
+    if (!jv || !jv.junction.signalized || this.egoInfo.inJunction || jv.distToLine < 0 || jv.distToLine > 48) return null;
+    return { dist: jv.distToLine, signal: this.world.signalState(jv.junction, jv.entry, this.time) };
+  }
+
+  /** GOD 大网 + PDP 前向：原始传感器 → 感知输出 → 轨迹 → 运动控制 */
+  private runStack(): void {
+    const B = this.stackBuf; const st = this.cfg.stack!; const ego = this.ego;
+    const goal = this.cfg.war ? this.checkpoint : null;
+    godSensors(this.world, ego, this.vehicles, goal, this.prevSteer, this.prevAccel, this.lightView(), B.godIn);
+    godForward(st.god, B.godIn, B.godOut, B.godHid);
+    // 导航特征（与 godSensors 末尾一致）
+    B.nav[0] = B.godIn[GOD_IN - 3]; B.nav[1] = B.godIn[GOD_IN - 2]; B.nav[2] = B.godIn[GOD_IN - 1];
+    pdpInput(B.godOut, B.godHid, ego.speed / 30, this.prevSteer / ego.spec.steerMax, this.prevAccel / 6, B.nav, this.threatUrgency, this.threatDist, B.pdpIn);
+    st.pdp.forward(B.pdpIn, B.pdpOut);
+    decodeTrajectory(smoothPdp(B), ego, B.pts);
+    trackTrajectory(ego, B.pts, B.ctrl);
+    this.pdpTraj = B.pts;
+  }
+
+  /** 记录一条全栈样本：GOD 传感器输入、自动标注标签、教师轨迹标签、PDP 额外输入（自车 / 导航 / 弹着） */
+  private recordStackSample(): void {
+    const B = this.stackBuf; const ego = this.ego; const st = this.egoState; const per = this.perceptions[0];
+    const goal = this.cfg.war ? this.checkpoint : null;
+    godSensors(this.world, ego, this.vehicles, goal, this.prevSteer, this.prevAccel, this.lightView(), B.godIn);
+    if (per) {
+      const jv = per.junction;
+      // 本周期的信号颜色（主循环在分支之后才更新 egoSignal，这里现算，避免标签滞后一个周期）
+      const info = this.egoInfo;
+      const sig = info.junction && info.entry && info.junction.signalized && !info.inJunction ? this.world.signalState(info.junction, info.entry, this.time) : -1;
+      godLabels(this.world, ego, this.vehicles, this.egoPath, this.egoInfo.s, per.laneEnds, jv ? jv.distToLine : -1, info.inJunction, sig, B.godLabel);
+    }
+    const tr = this.teacher;
+    const bComfort = Math.min(tr.bConf, ego.spec.bmax) * 0.9;
+    teacherTrajectory(ego, this.egoPath, this.egoInfo.s, st.desiredSpeed, st.stopGap, st.leadGap, st.leadSpeed, bComfort, B.pdpAct);
+    B.nav[0] = B.godIn[GOD_IN - 3]; B.nav[1] = B.godIn[GOD_IN - 2]; B.nav[2] = B.godIn[GOD_IN - 1];
+    this.stackSamples.push({ godIn: Float32Array.from(B.godIn), godLabel: per ? Float32Array.from(B.godLabel) : null, pdpAct: Float32Array.from(B.pdpAct), ego: Float32Array.from([ego.speed / 30, this.prevSteer / ego.spec.steerMax, this.prevAccel / 6]), nav: Float32Array.from(B.nav), threat: Float32Array.from([this.threatUrgency, this.threatDist]) });
   }
 
   private updateEgoStatus(): void {
@@ -835,7 +925,7 @@ export class Sim {
         this.staticLast.set(a.id, this.time);
         const since = this.staticSince.get(a.id);
         if (since === undefined) this.staticSince.set(a.id, this.time);
-        else if (this.time - since > 2.0 && a.speed < 0.8 && a.backTimer <= 0 && !(a.isEgo && this.cfg.egoMode !== 'script')) { a.backTimer = 1.8; this.staticSince.delete(a.id); }
+        else if (this.time - since > 2.0 && a.speed < 0.8 && a.backTimer <= 0 && !(a.isEgo && !this.egoReverses)) { a.backTimer = 1.8; this.staticSince.delete(a.id); }
         a.speed *= 0.2;
       }
     }
@@ -924,6 +1014,11 @@ export class Sim {
     for (const c of this.junctionCtl.values()) c.requests.delete(this.ego.id);
     this.egoStill = 0; this.egoStillLegit = 0;
     if (reason === 'stuck') this.ego.backTimer = 1.8;
+    else if (reason === 'hitStatic' && this.egoReverses && this.cfg.egoMode !== 'script') {
+      // 本能安全网络的脱困：短时间内反复撞上同一处静态物（规划层把车往墙里带）→ 直线倒车 1.8 s 后重新感知规划
+      const now = this.time; this.egoStaticHits = this.egoStaticHits.filter((t) => now - t < 8); this.egoStaticHits.push(now);
+      if (this.egoStaticHits.length >= 3 && this.ego.backTimer <= 0) { this.ego.backTimer = 1.8; this.egoStaticHits.length = 0; }
+    }
   }
 
   /** 切换战争之城（不中断行驶）：清空弹着 / 检查站状态，从当前位置继续 */

@@ -1,11 +1,16 @@
 // Node 训练入口：在 worker_threads 中并行评估，依次完成 行为克隆 → 进化策略（含 NPC 协同进化）→ 评估，
 // 产出 public/weights/ego_policy.json 与 work/train_report.json。
-// 用法：npm run train [-- --stage bc|es|all --gens 12 --bc-episodes 24 --workers 2]
+// 用法：npm run train [-- --stage bc|es|all|stack --gens 12 --bc-episodes 24 --workers 2]
+//   --stage stack：ADS 风格全栈（GOD 大网监督训练 → PDP 行为克隆 + DAgger → 进化策略），产出 public/weights/ego_stack.json
 import { Worker } from 'node:worker_threads';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { Trainer, type Evaluator, type NpcEval } from '../src/train/trainer.ts';
 import type { Sample } from '../src/train/rollout.ts';
 import { summarize, type PerSeed } from '../src/train/workerCore.ts';
+import { StackTrainer, type StackEvaluator } from '../src/train/stackTrainer.ts';
+import { unpackStackSamples, type StackSamplePack } from '../src/train/stack.ts';
+import { compactStack, type StackPlain } from '../src/engine/av/stack.ts';
+import type { StackSample } from '../src/engine/sim.ts';
 
 const args = process.argv.slice(2);
 const arg = (name: string, def: number): number => { const i = args.indexOf('--' + name); return i >= 0 ? Number(args[i + 1]) : def; };
@@ -68,6 +73,53 @@ const evaluator: Evaluator = {
     return summarize(parts.flatMap((p) => p[0].perSeed));
   },
 };
+
+const stackEvaluator: StackEvaluator = {
+  async collectStack(seeds, npcGenomes, warMix, stack) {
+    const chunks: number[][] = Array.from({ length: pool.length }, () => []);
+    seeds.forEach((s, i) => chunks[i % pool.length].push(s));
+    const parts = await Promise.all(chunks.map((ch, i) => ch.length === 0 ? Promise.resolve(null) : call<StackSamplePack>(i, 'collectStack', { seeds: ch, npcGenomes: Array.from(npcGenomes), warMix, stack })));
+    const out: StackSample[] = [];
+    for (const p of parts) if (p) out.push(...unpackStackSamples(p));
+    return out;
+  },
+  async evalStackPdp(thetas, god, seeds, npcGenomes, warMix) {
+    return scatter<number>(Array.from(thetas), 'evalStackPdp', { god, seeds, npcGenomes: Array.from(npcGenomes), warMix }, (p) => p);
+  },
+  async measureStack(god, pdpTheta, seeds, npcGenomes, warMix) {
+    const chunks: number[][] = Array.from({ length: pool.length }, () => []);
+    seeds.forEach((s, i) => chunks[i % pool.length].push(s));
+    const parts = await Promise.all(chunks.map((ch, i) => ch.length === 0 ? Promise.resolve([]) : call<{ perSeed: PerSeed[] }[]>(i, 'measureStack', { god, pdpTheta, seeds: ch, npcGenomes: Array.from(npcGenomes), warMix })));
+    return summarize(parts.flatMap((p) => p[0].perSeed));
+  },
+};
+
+if (stageArg === 'stack') {
+  const t0s = Date.now();
+  const st = new StackTrainer(stackEvaluator, 2027, 8);
+  let lastLog = '';
+  st.onChange((p) => { const last = p.log[p.log.length - 1]; if (last && last !== lastLog) { lastLog = last; console.log(`[${((Date.now() - t0s) / 1000).toFixed(0)}s] ${last}`); } if (process.stdout.isTTY) process.stdout.write(`\r\x1b[K[${((Date.now() - t0s) / 1000).toFixed(0)}s] ${p.stage}: ${p.text}`); });
+  const initIdx = args.indexOf('--stack-init');
+  if (initIdx >= 0) { if (!st.importStack(readFileSync(args[initIdx + 1], 'utf8'))) throw new Error('无法加载 --stack-init'); console.log(`已加载全栈初始权重 ${args[initIdx + 1]}`); }
+  else await st.trainGod({ godEpisodes: arg('god-episodes', 96), godValEpisodes: arg('god-val-episodes', 8), godEpochs: arg('god-epochs', 10), warMix: 0.5 });
+  await st.trainPdp({ godEpisodes: arg('god-episodes', 96), daggerRounds: arg('dagger', 3), daggerEpisodes: arg('dagger-episodes', 16), epochs: arg('epochs', 12), warMix: 0.5, onCheckpoint: (json, tag) => { mkdirSync('work', { recursive: true }); writeFileSync(`work/ego_stack_${tag}.json`, json); } });
+  const gensStack = arg('stack-gens', 6);
+  if (gensStack > 0) await st.runEs({ generations: gensStack, population: arg('pop', 12), seedsPerCand: arg('seeds', 4), evalSeeds: arg('evalseeds', 4), warMix: 0.5 });
+  const evs = await st.evaluate();
+  const reportStack: Record<string, unknown> = { date: new Date().toISOString(), workers, stage: 'stack', god: st.godMetrics, eval: evs, history: st.progress.history, bestReward: st.bestReward, log: st.progress.log, params: { god: st.god.numParams, pdp: st.pdp.numParams } };
+  mkdirSync('public/weights', { recursive: true });
+  mkdirSync('work', { recursive: true });
+  // 页面加载用 float16 + base64 紧凑形式（约 1/10 体积）；全精度检查点保留在 work/
+  { const full = JSON.parse(st.exportStack()) as StackPlain; writeFileSync('public/weights/ego_stack.json', JSON.stringify(compactStack(full))); writeFileSync('work/ego_stack_full.json', JSON.stringify(full)); }
+  writeFileSync('work/train_report_stack.json', JSON.stringify(reportStack, null, 2));
+  console.log(`\nGOD：${JSON.stringify(st.godMetrics)}；参数量 GOD ${st.god.numParams} / PDP ${st.pdp.numParams}`);
+  console.log(`教师：回报 ${evs.teacher.reward.toFixed(1)}，干净 ${Math.round(evs.teacher.cleanRate * 100)}%，行驶 ${evs.teacher.distance.toFixed(0)} m`);
+  console.log(`全栈：回报 ${evs.policy.reward.toFixed(1)}，干净 ${Math.round(evs.policy.cleanRate * 100)}%，行驶 ${evs.policy.distance.toFixed(0)} m，碰撞 ${evs.policy.egoCollisions}，闯灯 ${evs.policy.redLights}，险情 ${evs.policy.nearMisses}`);
+  console.log(`历史：${st.progress.history.map((h) => h.toFixed(1)).join(' → ')}`);
+  console.log(`总用时 ${((Date.now() - t0s) / 1000).toFixed(0)} s；权重已写入 public/weights/ego_stack.json`);
+  for (const w of pool) await w.terminate();
+  process.exit(0);
+}
 
 const trainer = new Trainer(evaluator, 2027, 8);
 // 可选：从已有权重继续（--init 路径）

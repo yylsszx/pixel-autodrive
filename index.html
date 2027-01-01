@@ -65,6 +65,7 @@
           <button data-ov="npcPaths" class="btn seg-btn" title="NPC 路径">NPC</button>
           <button data-ov="markers" class="btn seg-btn active" title="路口标记">路口</button>
           <button data-ov="perception" class="btn seg-btn active" title="主车感知：视野范围、看到的车道线与车辆">感知</button>
+          <button data-ov="god" class="btn seg-btn active" title="全栈模式：GOD 占用栅格（橙=静态物，黄=车辆）、预测的道路结构（品红虚线）、红绿灯识别、PDP 规划轨迹（青）">GOD</button>
         </div>
         <div class="seg" id="view-seg">
           <button data-view="iso" class="btn seg-btn active" title="经典等距视角">等距</button>
@@ -105,6 +106,7 @@
         <div class="buttons">
           <button id="btn-bc" class="btn" title="用脚本教师的驾驶数据做行为克隆预训练">① 行为克隆</button>
           <button id="btn-es" class="btn" title="以行为克隆解为锚点，用进化策略微调">② 进化策略</button>
+          <button id="btn-stack" class="btn" title="华为 ADS 风格全栈：GOD 大网（占用栅格 / 道路结构 / 红绿灯）监督训练 → PDP 行为克隆 + DAgger，在浏览器 Worker 里训练">③ 全栈 GOD→PDP</button>
           <button id="btn-eval" class="btn" title="固定种子评估：教师 / 当前策略">评估</button>
           <button id="btn-stop" class="btn" title="停止训练">停止</button>
         </div>
