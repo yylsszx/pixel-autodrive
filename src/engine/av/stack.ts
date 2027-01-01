@@ -13,6 +13,7 @@ import { pathPointAt } from '../world.ts';
 import { castRay, rayObb, type RayHit } from '../sensors.ts';
 import { HALF_WIDTH, SPEED_LIMIT } from '../citynn.ts';
 import type { Vehicle } from '../vehicle.ts';
+import type { Detected } from './perceive.ts';
 import { clamp } from '../math.ts';
 
 export const GOD_CFG = {
@@ -313,11 +314,13 @@ export function trackTrajectory(ego: Vehicle, pts: TrajPoint[], out: { steer: nu
 }
 
 // ---------------------------------------------------------------------------
-// 本能安全网络：基于 GOD 占用栅格的前向安全车速（50 Hz 调用，确定性）
+// 本能安全网络：50 Hz 确定性兜底。静态 = min(占用格版, 射线版)，车辆 = 反应层跟踪对象
 // ---------------------------------------------------------------------------
 
-/** 前方本车道（横向 ±1.8 m）内最近的被占据栅格 → 允许车速；无占据返回 Infinity */
-export function instinctSpeed(godOut: Float32Array, ego: Vehicle): number {
+/** 占用格版静态安全车速：前方本车道（±1.8 m + 半车宽）内最近的静态占用格 → 允许车速。
+ *  3 m 格粒度自带宽裕量——贴着并行墙行驶时格子先被点亮（车速被压到很低），是防侧向刮蹭的主力；
+ *  代价是墙面实际还隔 1–2 m 时也会早停（车辆格融合修复后实测不再造成卡死回合）。 */
+export function cellStaticSpeed(godOut: Float32Array, ego: Vehicle): number {
   const cols = GOD_CFG.gridCols; const C = GOD_CFG.cell;
   const b = ego.spec.bmax * 0.7;
   for (let r = 0; r < GOD_CFG.gridRows; r++) {
@@ -326,16 +329,77 @@ export function instinctSpeed(godOut: Float32Array, ego: Vehicle): number {
     for (let c = 0; c < cols; c++) {
       const l = (c + 0.5 - cols / 2) * C;
       if (Math.abs(l) > 1.8 + ego.spec.wid / 2) continue;
-      if (godOut[GOD_OFF.occStatic + r * cols + c] > 0.6 || godOut[GOD_OFF.occVehicle + r * cols + c] > 0.6) { hit = true; break; }
+      if (godOut[GOD_OFF.occStatic + r * cols + c] > 0.6) { hit = true; break; }
     }
     if (hit) { const gap = s - C / 2 - ego.spec.len / 2; return Math.sqrt(2 * b * Math.max(gap - 1.5, 0)); }
   }
   return Infinity;
 }
 
-/** 本能层加速度上限：占用栅格前向安全车速 + 反应式避让（对感知到的车辆） */
-export function instinctAccel(ego: Vehicle, godOut: Float32Array, reactive: number | null): number | null {
-  const vSafe = instinctSpeed(godOut, ego);
+/** 射线版静态安全车速：前方本车道内最近的静态命中点 → 允许车速；无命中返回 Infinity。
+ *  直接用原始传感器（激光雷达 64 线 + 前视摄像头各列）的命中点，不经过 GOD 的占用栅格——
+ *  占用格在路口转弯时有秒级感知滞后（撞墙发生在墙"刚刚"出现在栅格里的时刻），命中点零延迟，补上这个洞。 */
+export function lidarStaticSpeed(godIn: Float32Array, ego: Vehicle): number {
+  const R = GOD_CFG.range;
+  const halfLane = 1.8 + ego.spec.wid / 2;
+  const b = ego.spec.bmax * 0.7;
+  let vSafe = Infinity;
+  const consider = (px: number, py: number): void => {
+    if (px <= 0.5 || px > R || Math.abs(py) > halfLane) return;
+    const gap = px - ego.spec.len / 2;
+    const v = Math.sqrt(2 * b * Math.max(gap - 1.2, 0));
+    if (v < vSafe) vSafe = v;
+  };
+  for (let i = 0; i < GOD_CFG.rays; i++) {
+    const b4 = 4 * i;
+    if (godIn[b4 + 1] > 0.02 && (godIn[b4 + 2] !== 0 || godIn[b4 + 3] !== 0)) consider(godIn[b4 + 2] * R, godIn[b4 + 3] * R);
+  }
+  const camBase = GOD_CFG.rays * 4;
+  for (let c = 0; c < GOD_CFG.camCols; c++) {
+    const b8 = camBase + 8 * c;
+    if (godIn[b8] > 0.02) {
+      const d = R * (1 - godIn[b8]);
+      const rel = ((c + 0.5) / GOD_CFG.camCols * 2 - 1) * GOD_CFG.camFov;
+      consider(d * Math.cos(rel), d * Math.sin(rel));
+    }
+  }
+  return vSafe;
+}
+
+/** 本能层静态安全车速 = min(占用格宽裕量版, 射线零延迟版) */
+export function instinctSpeed(godIn: Float32Array, godOut: Float32Array, ego: Vehicle): number {
+  return Math.min(cellStaticSpeed(godOut, ego), lidarStaticSpeed(godIn, ego));
+}
+
+/** 车辆占用融合：GOD 预测的车辆格只有在自车感知（激光雷达 / 视野内被跟踪的对象）证实时才保留，
+ *  否则压到 0.12 以下——既防止幻影格经 PDP 输入把车冻在路口里，也让运行时输入分布更接近训练标签
+ *  （标签里的车辆占用全部来自真实车辆）。在 runStack 的 godForward 之后调用。 */
+export function fuseVehicleOccupancy(godOut: Float32Array, objects: Detected[], ego: Vehicle): void {
+  if (objects.length === 0) {
+    for (let i = 0; i < GOD_OCC; i++) if (godOut[GOD_OFF.occVehicle + i] > 0.12) godOut[GOD_OFF.occVehicle + i] = 0.12;
+    return;
+  }
+  const fx = Math.cos(ego.heading); const fy = Math.sin(ego.heading);
+  const C = GOD_CFG.cell; const cols = GOD_CFG.gridCols;
+  for (let r = 0; r < GOD_CFG.gridRows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = GOD_OFF.occVehicle + r * cols + c;
+      if (godOut[i] <= 0.12) continue;
+      const s = (r + 0.5) * C; const l = (c + 0.5 - cols / 2) * C;
+      const wx = ego.x + fx * s - fy * l; const wy = ego.y + fy * s + fx * l;
+      let ok = false;
+      for (const d of objects) {
+        const o = d.vehicle;
+        if (Math.abs(o.x - wx) <= 4.5 && Math.abs(o.y - wy) <= 4.5) { ok = true; break; }
+      }
+      if (!ok) godOut[i] = 0.12;
+    }
+  }
+}
+
+/** 本能层加速度上限：静态安全车速（占用格 ∩ 射线）+ 反应式避让（对被跟踪的车辆）；均为 50 Hz 确定性兜底 */
+export function instinctAccel(ego: Vehicle, godIn: Float32Array, godOut: Float32Array, reactive: number | null): number | null {
+  const vSafe = instinctSpeed(godIn, godOut, ego);
   let a: number | null = vSafe < ego.speed ? Math.max(-ego.spec.bmax * 0.8, Math.min(ego.spec.amax, (vSafe - ego.speed) / 0.35)) : null;
   if (reactive !== null && (a === null || reactive < a)) a = reactive;
   return a;

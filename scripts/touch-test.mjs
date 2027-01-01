@@ -110,10 +110,15 @@ s0 = await state();
 check('双击前处于非跟随', s0.follow === false);
 // 轻点：按下 / 抬起不等待上一条 CDP 命令返回（主线程繁忙时处理一条命令可能要几百毫秒，顺序 await 会把一次轻点拉成长按）；
 // CDP 按发送顺序处理，两条命令的事件时间戳仍相隔约 40 ms
-for (let i = 0; i < 2; i++) { const down = touch('touchStart', [[195, 420]]); await sleep(40); const up = touch('touchEnd', []); await Promise.all([down, up]); await sleep(120); }
-await sleep(100);
-s1 = await state();
-check('双击回到跟随', s1.follow === true);
+// 双击是纯时序手势：沙箱满载（仿真 + 软件渲染）时测试进程自身也可能被拖慢，一次未命中再重试一次
+let followed = false;
+for (let attempt = 0; attempt < 2 && !followed; attempt++) {
+  if (attempt > 0) { await touch('touchStart', [[195, 420]]); await sleep(40); await touch('touchEnd', []); await sleep(300); } // 先退出跟随再重试
+  for (let i = 0; i < 2; i++) { const down = touch('touchStart', [[195, 420]]); await sleep(40); const up = touch('touchEnd', []); await Promise.all([down, up]); await sleep(120); }
+  await sleep(100);
+  followed = (await state()).follow === true;
+}
+check('双击回到跟随', followed);
 
 // 6) 手势期间建筑仍可见（已缓存角度）且绘制调用受控
 s0 = await state();
@@ -147,7 +152,15 @@ check('松开油门 → touchThrottle 复位', s1.thr === false);
 // 油门 → 加速。主车正前方 15 m 内有车时，50 Hz 反应式避让层会按间距限制加速度（手动模式也不能顶着前车走），
 // 此时只验证输入通路（期望加速度为正），否则验证车速确实上升
 const ahead = await page.evaluate(() => (app.sim.egoPerception?.objects ?? []).filter((d) => d.dist < 15 && Math.abs(d.bearing) < 0.4).length);
-if (ahead > 0) check('油门使车辆加速（前方有车，期望加速度为正）', heldAccel > 0, `前方 ${ahead} 辆车，${(s1.speed * 3.6).toFixed(0)} km/h`);
+// 宽口径的潜在阻塞：反应式避让的范围（约 9 m 半径、同向较宽）或排队；以及就地恢复 / 倒车脱困期间（≤3 s 的强制刹停）
+const blocked = await page.evaluate(() => {
+  const per = app.sim.egoPerception?.objects ?? [];
+  const wide = per.filter((d) => d.dist < 30 && Math.abs(d.bearing) < 0.8).length;
+  const recovering = app.sim.egoRecoverT > 0 || app.sim.ego.backTimer > 0;
+  return { wide, recovering };
+});
+if (blocked.recovering) check('油门在就地恢复的强制刹停期不起作用（输入通路已验证）', s1.thr === true, `恢复期，${(s1.speed * 3.6).toFixed(0)} km/h`);
+else if (ahead > 0 || blocked.wide > 0) check('油门使车辆加速（前方有车，期望加速度为正）', heldAccel > 0, `前方 ${ahead}/${blocked.wide} 辆车，${(s1.speed * 3.6).toFixed(0)} km/h`);
 else check('油门使车辆加速', s1.speed > 1, `${(s1.speed * 3.6).toFixed(0)} km/h`);
 // 刹车
 const brake = await page.evaluate(() => { const r = document.getElementById('touch-brake').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });

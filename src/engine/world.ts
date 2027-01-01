@@ -68,8 +68,8 @@ export interface Junction {
 }
 
 /** 单个相位：绿 8 s / 黄 2 s / 全红 1 s */
-export const SIGNAL_PHASE = [8, 2, 1] as const;
-export const SIGNAL_PHASE_LEN = 11;
+export const SIGNAL_PHASE = [8, 2, 2] as const;   // 绿 8 s + 黄 2 s + 全红 2 s：全红要够上一个相位没走完的慢速左转车清空路口
+export const SIGNAL_PHASE_LEN = 12;
 /** 两相位路口的周期（兼容旧接口） */
 export const SIGNAL_PERIOD = SIGNAL_PHASE_LEN * 2;
 /** 相位偏移按路口 id 伪随机。曾试过两种协调方案并做了 48 回合对比：沿东 / 北方向的绿波偏移、以及相邻路口同相位的网格偏移，
@@ -667,7 +667,12 @@ function buildJunction(world: World, id: number, cx: number, cy: number): Juncti
       group[e] = assigned >= 0 ? assigned : (pairDir.length > 0 ? other : (Math.abs(ux[e]) >= Math.abs(uy[e]) ? 0 : 1));
     }
     for (let e = 0; e < entries.length; e++) entries[e].group = group[e];
-    phases = Math.max(1, Math.min(3, g));
+    // 相位数 = 实际用到的最大组号 + 1（上限 3，与 signalState 的 clamp 一致）。
+    // 之前用"配对数"当相位数：未配对的进口道分到"另一相"时会越界（1 对时给组 1、2 对时给组 2），
+    // 那条进口道永远红灯，排队车辆无限堆积直到整片路网锁死。
+    let maxG = 0;
+    for (let e = 0; e < entries.length; e++) if (group[e] > maxG) maxG = group[e];
+    phases = Math.min(3, maxG + 1);
   }
   let radius = 8;
   for (const e of entries) radius = Math.max(radius, Math.hypot(e.x - cx, e.y - cy));

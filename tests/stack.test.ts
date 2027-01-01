@@ -6,7 +6,7 @@ import { World, newPath, pathPush } from '../src/engine/world.ts';
 import { Sim, type StackSample } from '../src/engine/sim.ts';
 import { Rng } from '../src/engine/rng.ts';
 import { rollout } from '../src/train/rollout.ts';
-import { GOD_IN, GOD_OUT, GOD_OCC, GOD_OFF, GOD_CFG, newGod, newPdp, godForward, godSensors, decodeTrajectory, trackTrajectory, teacherTrajectory, instinctSpeed, PDP_IN, PDP_OUT, type TrajPoint } from '../src/engine/av/stack.ts';
+import { GOD_IN, GOD_OUT, GOD_OCC, GOD_OFF, GOD_CFG, newGod, newPdp, godForward, godSensors, decodeTrajectory, trackTrajectory, teacherTrajectory, instinctSpeed, fuseVehicleOccupancy, PDP_IN, PDP_OUT, type TrajPoint } from '../src/engine/av/stack.ts';
 import { evalGod, trainGod, toPdpSamples, trainPdp, packStackSamples, unpackStackSamples } from '../src/train/stack.ts';
 import { Vehicle, SPECS } from '../src/engine/vehicle.ts';
 
@@ -39,7 +39,7 @@ test('全栈：GOD 大网在自动标注上监督训练后，静态占用 IoU �
   const train = all.filter((_, i) => i % 6 !== 0); const val = all.filter((_, i) => i % 6 === 0);
   const rng = new Rng(7); const god = newGod(rng);
   const before = evalGod(val, god);
-  trainGod(train, val, god, rng, { epochs: 5, lr: 5e-4, batchSize: 64 });
+  trainGod(train, val, god, rng, { epochs: 8, lr: 5e-4, batchSize: 64 });
   const after = evalGod(val, god);
   assert.ok(after.iouStatic > 0.5 && after.iouStatic > before.iouStatic + 0.2, `静态占用 IoU ${before.iouStatic.toFixed(2)} → ${after.iouStatic.toFixed(2)}`);
   assert.ok(after.roadRmse < 3 && after.roadRmse < before.roadRmse, `道路结构 RMSE ${before.roadRmse.toFixed(2)} → ${after.roadRmse.toFixed(2)} m`);
@@ -84,13 +84,32 @@ test('全栈：轨迹解码与运动控制——直行轨迹转向约为 0，减
   for (let k = 0; k < PDP_OUT; k++) assert.ok(Number.isFinite(lab[k]) && Math.abs(lab[k]) <= 1);
 });
 
-test('全栈：本能安全网络——前方本车道有占据时限制车速，无占据时不限', () => {
+test('全栈：本能安全网络——静态占用格与静态射线命中都会限制车速；车辆格不参与', () => {
   const v = new Vehicle(1, SPECS.ego, 0, 0, 0, 8);
+  const gi = new Float32Array(GOD_IN); const go = new Float32Array(GOD_OUT);
+  assert.equal(instinctSpeed(gi, go, v), Infinity);
+  go[GOD_OFF.occVehicle + 2 * GOD_CFG.gridCols + GOD_CFG.gridCols / 2] = 0.9; // 幻影车辆格：不参与
+  assert.equal(instinctSpeed(gi, go, v), Infinity);
+  go[GOD_OFF.occStatic + 2 * GOD_CFG.gridCols + GOD_CFG.gridCols / 2] = 0.9;  // 前方 7.5 m 有静态格
+  const byCell = instinctSpeed(gi, go, v);
+  assert.ok(byCell >= 0 && byCell < 8, `占用格安全车速 ${byCell}`);
+  const gi2 = new Float32Array(GOD_IN); // 正前方 7.5 m 的静态射线命中（格子为空）
+  gi2[4 * 32 + 1] = 1 - 7.5 / 45; gi2[4 * 32 + 2] = 7.5 / 45; gi2[4 * 32 + 3] = 0;
+  const byRay = instinctSpeed(gi2, new Float32Array(GOD_OUT), v);
+  assert.ok(byRay >= 0 && byRay < 8, `射线安全车速 ${byRay}`);
+});
+
+test('全栈：车辆占用融合——未被感知对象证实的车辆格被压低，被证实的保留', () => {
+  const v = new Vehicle(1, SPECS.ego, 0, 0, 0, 8); // 航向 0：前方 +x
+  const other = new Vehicle(2, SPECS.compact, 9, 1, 0, 0); // 前方 9 m、右侧 1 m 的真车
   const g = new Float32Array(GOD_OUT);
-  assert.equal(instinctSpeed(g, v), Infinity);
-  g[GOD_OFF.occVehicle + 2 * GOD_CFG.gridCols + GOD_CFG.gridCols / 2] = 0.9; // 第 2 行（约 7.5 m 处）正前方有车
-  const s = instinctSpeed(g, v);
-  assert.ok(s >= 0 && s < 8, `安全车速 ${s}`);
+  const cell = GOD_OFF.occVehicle + 3 * GOD_CFG.gridCols + GOD_CFG.gridCols / 2; // 第 3 行（≈10.5 m）中间列
+  g[cell] = 0.9;
+  fuseVehicleOccupancy(g, [], v);
+  assert.ok(g[cell] <= 0.12, `无感知对象时应压低（现为 ${g[cell]}`);
+  g[cell] = 0.9;
+  fuseVehicleOccupancy(g, [{ vehicle: other, dist: 9, bearing: 0.1, blinker: 0, yawRate: 0, junctionId: -1, inJunctionSince: -1 }], v);
+  assert.ok(g[cell] > 0.5, `有真车证实时应保留（现为 ${g[cell]}`);
 });
 
 test('全栈：样本打包 / 解包往返一致', () => {

@@ -7,7 +7,7 @@ import { Vehicle, SPECS, NPC_KINDS, NPC_KIND_WEIGHTS, NPC_KINDS_WAR, NPC_KIND_WE
 import { Rng, hash32 } from './rng.ts';
 import { obbOverlap, type ObbCorners } from './math.ts';
 import { drive, buildRoute, newDriveState, traits, defaultGenome, teacherGenome, findEntry, laneOffset, reactiveAccel, type DriveState, type DriveContext, type RouteInfo, type Traits, type JunctionPlan } from './npc/driver.ts';
-import { GOD_IN, smoothPdp, godSensors, godLabels, godForward, pdpInput, decodeTrajectory, trackTrajectory, instinctAccel, newStackBuffers, teacherTrajectory, type AvStack, type StackBuffers, type TrajPoint } from './av/stack.ts';
+import { GOD_IN, smoothPdp, godSensors, fuseVehicleOccupancy, instinctSpeed, godLabels, godForward, pdpInput, decodeTrajectory, trackTrajectory, instinctAccel, newStackBuffers, teacherTrajectory, type AvStack, type StackBuffers, type TrajPoint } from './av/stack.ts';
 import { perceive, newPerception, type Perception, type TrackInfo } from './av/perceive.ts';
 import { observe, OBS_DIM, RAYS, castRay, type RayHit } from './sensors.ts';
 import type { Mlp } from './nn.ts';
@@ -570,6 +570,8 @@ export class Sim {
   private get egoReverses(): boolean { return this.cfg.egoMode === 'script' || (this.cfg.egoMode === 'policy' && !!this.cfg.stack); }
   /** 主车最近的撞静态物时刻（全栈模式：8 s 内 ≥3 次即视为顶在墙上，倒车脱困） */
   private egoStaticHits: number[] = [];
+  /** 低速近墙兜底（Apollo fallback 场景思路）：本能层把车速压到爬行说明 PDP 轨迹正对静态物，横向临时交给教师 */
+  private stackCrawl = false;
 
   /** 推进一步物理步长 */
   step(): void {
@@ -585,7 +587,7 @@ export class Sim {
         const per = this.perceptions[i];
         const g = per ? reactiveAccel(v, per.objects) : null;
         // 主车在全栈模式下：本能安全网络 = GOD 占用栅格前向安全车速 ∩ 反应式避让
-        const gg = v.isEgo && this.cfg.stack && this.cfg.egoMode === 'policy' && this.controlTicks > 0 ? instinctAccel(v, this.stackBuf.godOut, g) : g;
+        const gg = v.isEgo && this.cfg.stack && this.cfg.egoMode === 'policy' && this.controlTicks > 0 ? instinctAccel(v, this.stackBuf.godIn, this.stackBuf.godOut, g) : g;
         v.accelTarget = gg !== null ? Math.min(v.plannedAccel, gg) : v.plannedAccel;
       }
     }
@@ -646,7 +648,10 @@ export class Sim {
       this.teacherAct[0] = t.steer / ego.spec.steerMax;
       this.teacherAct[1] = this.egoState.desiredSpeed / V_DES_MAX * 2 - 1;
       this.runStack();
-      ego.steerTarget = this.stackBuf.ctrl.steer;
+      // 低速近墙兜底：vSafe < 2 视为轨迹正对静态物（进入），恢复到 4 以上交还 PDP（迟滞）
+      const vSafe = instinctSpeed(this.stackBuf.godIn, this.stackBuf.godOut, ego);
+      this.stackCrawl = this.stackCrawl ? vSafe < 4.0 : vSafe < 2.0;
+      ego.steerTarget = this.stackCrawl ? t.steer : this.stackBuf.ctrl.steer;
       let acc = this.stackBuf.ctrl.accel;
       // 规则安全盾：教师紧急制动；或教师要求停车 / 让行（红灯、让行、停车线）而全栈仍想更快时，跟随教师的减速，避免缓慢滑过停车线
       if (t.accel < -4 || ((this.egoState.stopGap >= 0 || this.egoState.yielding) && t.accel < acc)) acc = t.accel;
@@ -709,6 +714,8 @@ export class Sim {
     const goal = this.cfg.war ? this.checkpoint : null;
     godSensors(this.world, ego, this.vehicles, goal, this.prevSteer, this.prevAccel, this.lightView(), B.godIn);
     godForward(st.god, B.godIn, B.godOut, B.godHid);
+    // 感知融合：车辆占用格须被自车实际跟踪到的对象证实（对应 Apollo/Autoware 的障碍物跟踪，防止幻影格冻死路口）
+    fuseVehicleOccupancy(B.godOut, this.perceptions[0]?.objects ?? [], ego);
     // 导航特征（与 godSensors 末尾一致）
     B.nav[0] = B.godIn[GOD_IN - 3]; B.nav[1] = B.godIn[GOD_IN - 2]; B.nav[2] = B.godIn[GOD_IN - 1];
     pdpInput(B.godOut, B.godHid, ego.speed / 30, this.prevSteer / ego.spec.steerMax, this.prevAccel / 6, B.nav, this.threatUrgency, this.threatDist, B.pdpIn);

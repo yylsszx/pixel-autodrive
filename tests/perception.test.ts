@@ -152,7 +152,7 @@ test('连续驾驶：策略模式在路口内就地恢复后重新规划，路�
   const city = new City(1); const world = new World(city, 2000);
   const w = JSON.parse(readFileSync(new URL('../public/weights/ego_policy.json', import.meta.url), 'utf8'));
   const policy = Mlp.fromPlain({ sizes: w.sizes, hidden: 'tanh', out: 'tanh', w: w.w, b: w.b });
-  const sim = new Sim({ city, episodeSeed: 7020, egoMode: 'policy', policy, world, npcCount: 12, horizon: 60 });
+  const sim = new Sim({ city, episodeSeed: 7023, egoMode: 'policy', policy, world, npcCount: 12, horizon: 60 });
   let recoveries = 0;
   while (!sim.done) {
     sim.step();
@@ -161,7 +161,7 @@ test('连续驾驶：策略模式在路口内就地恢复后重新规划，路�
     for (let i = 48; i < 63; i++) assert.ok(Number.isFinite(sim.obs[i]), `t=${sim.time.toFixed(2)} 观测第 ${i} 维出现 NaN`);
     recoveries = sim.metrics.recoveries;
   }
-  // 该种子在旧实现里会在路口内恢复后的第一个规划周期产生 NaN（进口段为空）
+  // 该种子会在路口内失误就地恢复；旧实现在恢复后的第一个规划周期产生 NaN（进口段为空）。信号相位修复后换用仍会触发恢复的种子
   assert.ok(recoveries >= 1, '该场景应触发过就地恢复');
   assert.ok(sim.metrics.distance > 50, `恢复后应继续行驶（里程 ${sim.metrics.distance.toFixed(0)} m）`);
 });
