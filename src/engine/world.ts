@@ -55,7 +55,7 @@ export interface JunctionEntry {
   dx: number; dy: number;     // 由路口中心指向外部的单位方向
   cls: RoadClass;
   halfWidth: number;
-  group: 0 | 1;               // 信号灯相位组
+  group: number;              // 信号灯相位组（0 … phases-1）
 }
 export interface Junction {
   id: number;
@@ -63,10 +63,21 @@ export interface Junction {
   radius: number;             // 质心到最远进口道的距离
   entries: JunctionEntry[];
   signalized: boolean;
+  /** 信号相位数（= 进口道配对的对数，2 或 3；每相位 8 s 绿 + 2 s 黄 + 1 s 全红） */
+  phases: number;
 }
 
-export const SIGNAL_CYCLE = [8, 2, 1, 8, 2, 1] as const;
-export const SIGNAL_PERIOD = 22;
+/** 单个相位：绿 8 s / 黄 2 s / 全红 1 s */
+export const SIGNAL_PHASE = [8, 2, 1] as const;
+export const SIGNAL_PHASE_LEN = 11;
+/** 两相位路口的周期（兼容旧接口） */
+export const SIGNAL_PERIOD = SIGNAL_PHASE_LEN * 2;
+/** 相位偏移按路口 id 伪随机。曾试过两种协调方案并做了 48 回合对比：沿东 / 北方向的绿波偏移、以及相邻路口同相位的网格偏移，
+ *  两者都让主车行程车速下降（反方向车流一路红灯 / 相邻路口同时放行互相顶死），因此保留随机偏移；路口内不排队靠"不堵在路口里"规则解决。 */
+export function signalOffset(j: { id: number; phases?: number }): number {
+  const phases = Math.max(1, Math.min(3, j.phases ?? 2));
+  return (j.id % (SIGNAL_PHASE_LEN * phases * 10)) / 10;
+}
 
 export interface CenterHit {
   x: number; y: number;   // 中心线上最近点
@@ -564,18 +575,14 @@ export class World {
 
   /** 信号灯状态：0 绿 / 1 黄 / 2 红 */
   signalState(j: Junction, entry: JunctionEntry, t: number): number {
-    const offset = (j.id % (SIGNAL_PERIOD * 10)) / 10;
-    const tt = (t + offset) % SIGNAL_PERIOD;
-    let acc = 0;
-    for (let k = 0; k < SIGNAL_CYCLE.length; k++) {
-      acc += SIGNAL_CYCLE[k];
-      if (tt < acc) {
-        const within = k % 3; // 0 绿 1 黄 2 全红
-        if (within === 2) return 2;
-        return entry.group === (k < 3 ? 0 : 1) ? within : 2;
-      }
-    }
-    return 2;
+    const offset = signalOffset(j);
+    const phases = Math.max(1, Math.min(3, j.phases || 2));
+    const tt = (t + offset) % (SIGNAL_PHASE_LEN * phases);
+    const phase = Math.floor(tt / SIGNAL_PHASE_LEN); // 当前放行的相位组
+    const u = tt - phase * SIGNAL_PHASE_LEN;
+    if (u < SIGNAL_PHASE[0]) return entry.group === phase ? 0 : 2; // 绿
+    if (u < SIGNAL_PHASE[0] + SIGNAL_PHASE[1]) return entry.group === phase ? 1 : 2; // 黄
+    return 2; // 全红
   }
 }
 
@@ -621,25 +628,51 @@ function buildJunction(world: World, id: number, cx: number, cy: number): Juncti
       }
     }
   }
-  // 信号相位分组：以“穿过路口的轴线”（与轴线夹角 < 45° 的进口道最多，平手取等级高者）为 A 相，其余为 B 相。
-  // 这样 Y 形 / 浅角汇入路口的直行车道同相，汇入道路单独一相。
+  // 信号相位分组：把“位置上最对向”的两个进口道配成一对（互相为对方的最对向者），同一对同一相位，不同对不同相位；
+  // 没配上的进口道归到与其方向共线的那一对，否则归另一相。
+  // 不能按进口道切线的绝对方向分组：涌现城市里有 Y 形浅角路口，次路在路口内急转，两端的切向会分到不同相位组，
+  // 而斜穿的直行车流与主路直行会在同一相位里冲突。
+  let phases = 1;
   if (entries.length > 0) {
-    let mainIdx = 0; let bestCount = -1; let bestCls = -1;
+    let mx = 0; let my = 0;
+    for (const e of entries) { mx += e.x; my += e.y; }
+    mx /= entries.length; my /= entries.length;
+    const ux = new Float64Array(entries.length); const uy = new Float64Array(entries.length);
+    for (let e = 0; e < entries.length; e++) { const dx = entries[e].x - mx; const dy = entries[e].y - my; const l = Math.hypot(dx, dy) || 1; ux[e] = dx / l; uy[e] = dy / l; }
+    const opp = new Int32Array(entries.length).fill(-1);
     for (let e = 0; e < entries.length; e++) {
-      const m = entries[e];
-      let count = 0; let cls = -1;
-      for (const o of entries) if (Math.abs(o.dx * m.dx + o.dy * m.dy) > Math.cos(Math.PI / 4)) { count++; cls = Math.max(cls, o.cls); }
-      if (count > bestCount || (count === bestCount && cls > bestCls)) { bestCount = count; bestCls = cls; mainIdx = e; }
+      let best = -1; let bestDot = 1;
+      for (let o = 0; o < entries.length; o++) { if (o === e) continue; const d = ux[o] * ux[e] + uy[o] * uy[e]; if (d < bestDot) { bestDot = d; best = o; } }
+      opp[e] = best;
     }
-    const m = entries[mainIdx];
-    for (const e of entries) {
-      e.group = Math.abs(e.dx * m.dx + e.dy * m.dy) > Math.cos(Math.PI / 4) ? 0 : 1;
+    const group = new Int8Array(entries.length).fill(-1);
+    const pairDir: number[][] = [];
+    let g = 0;
+    for (let e = 0; e < entries.length; e++) {
+      if (group[e] >= 0 || opp[e] < 0 || opp[opp[e]] !== e) continue;
+      const o = opp[e];
+      // 前 3 对各自一相；更多对时循环复用相位（极罕见）
+      group[e] = g % 3; group[o] = g % 3;
+      const dx = entries[o].x - entries[e].x; const dy = entries[o].y - entries[e].y; const l = Math.hypot(dx, dy) || 1;
+      pairDir.push([dx / l, dy / l, g % 3]);
+      g++;
     }
+    for (let e = 0; e < entries.length; e++) {
+      if (group[e] >= 0) continue;
+      let assigned = -1;
+      for (const [px, py, pg] of pairDir) { if (Math.abs(px * ux[e] + py * uy[e]) > Math.SQRT1_2) { assigned = pg; break; } }
+      // 没有共线的对：归到另一相（没有配对时退回按位置的绝对方向分组）
+      // 对数为 1 时“另一相”只能是 1；对数 ≥ 2 时取一个不与任何对共线的相位（1 或 2，取最小未用的）
+      const other = pairDir.length === 1 ? 1 : pairDir.length === 2 ? 2 : 0;
+      group[e] = assigned >= 0 ? assigned : (pairDir.length > 0 ? other : (Math.abs(ux[e]) >= Math.abs(uy[e]) ? 0 : 1));
+    }
+    for (let e = 0; e < entries.length; e++) entries[e].group = group[e];
+    phases = Math.max(1, Math.min(3, g));
   }
   let radius = 8;
   for (const e of entries) radius = Math.max(radius, Math.hypot(e.x - cx, e.y - cy));
   const signalized = entries.length >= 3 && entries.some((e) => e.cls >= ROAD_CLASS.MAIN);
-  return { id, x: cx, y: cy, radius, entries, signalized };
+  return { id, x: cx, y: cy, radius, entries, signalized, phases };
 }
 
 // ---------------------------------------------------------------------------

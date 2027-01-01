@@ -20,6 +20,7 @@
         <div class="row"><span class="label">模式</span><span id="mode" class="value accent">教师</span></div>
         <div class="bar"><div id="accel-bar" class="bar-fill"></div></div>
         <div class="row small"><span id="reward" class="value">累计奖励 0.0</span></div>
+        <div class="row small"><span id="trip" class="value dim">0.00 km · 0 km/h · 失误 0</span></div>
       </section>
 
       <!-- 右上：场景信息 -->
@@ -56,13 +57,14 @@
           <button data-mode="policy" class="btn seg-btn" id="btn-policy" title="神经网络策略驾驶">策略</button>
           <button data-mode="manual" class="btn seg-btn" title="方向键 / WASD 手动驾驶">手动</button>
         </div>
-        <button id="btn-reset" class="btn" title="重置本回合">↻ 回合</button>
-        <button id="btn-next" class="btn" title="换一个回合">下一回合</button>
+        <button id="btn-reset" class="btn" title="回到本次出发起点">↻ 重开</button>
+        <button id="btn-next" class="btn" title="换一个起点重新出发">换起点</button>
         <div class="seg" id="overlay-seg">
           <button data-ov="lidar" class="btn seg-btn active" title="激光雷达射线">雷达</button>
           <button data-ov="path" class="btn seg-btn active" title="规划路径">路径</button>
           <button data-ov="npcPaths" class="btn seg-btn" title="NPC 路径">NPC</button>
           <button data-ov="markers" class="btn seg-btn active" title="路口标记">路口</button>
+          <button data-ov="perception" class="btn seg-btn active" title="主车感知：视野范围、看到的车道线与车辆">感知</button>
         </div>
         <div class="seg" id="view-seg">
           <button data-view="iso" class="btn seg-btn active" title="经典等距视角">等距</button>

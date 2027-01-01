@@ -38,7 +38,7 @@ export class App {
   episodeSeed = 1000;
   citySeed = 1;
   resMode: 'sharp' | 'pixel' = 'sharp';
-  readonly overlays: OverlayFlags = { lidar: true, path: true, npcPaths: false, markers: true };
+  readonly overlays: OverlayFlags = { lidar: true, path: true, npcPaths: false, markers: true, perception: true };
   private keys = new Set<string>();
   private acc = 0;
   private lastT = 0;
@@ -51,8 +51,6 @@ export class App {
   private touchSteer = 0;
   private touchThrottle = false;
   private touchBrake = false;
-  private autoRestartT = -1;
-  private wasDone = false;
   private trainer: Trainer | null = null;
   private evaluator: BrowserEvaluator | null = null;
   private lastProgress: TrainProgress | null = null;
@@ -93,7 +91,7 @@ export class App {
   }
 
   private makeSim(): Sim {
-    const sim = new Sim({ city: this.city, episodeSeed: this.episodeSeed, egoMode: this.mode, policy: this.policy, world: this.world, npcCount: 12, horizon: this.war ? 90 : 60, war: this.war });
+    const sim = new Sim({ city: this.city, episodeSeed: this.episodeSeed, egoMode: this.mode, policy: this.policy, world: this.world, npcCount: 12, horizon: 1e9, war: this.war }); // 连续驾驶：不设回合时长，失误就地恢复
     this.tracker = new RewardTracker();
     this.acc = 0;
 
@@ -344,8 +342,8 @@ export class App {
     $('war-panel').classList.toggle('hidden', !on);
     document.body.classList.toggle('war', on);
     this.fx.decals.length = 0; this.fx.explosions.length = 0;
-    this.resetEpisode();
-    this.toast(on ? '战争之城：到达 5 个检查站，注意弹着预警' : '回到和平之城');
+    this.sim.setWar(on); // 不跳回起点：沿当前的路继续开
+    this.toast(on ? '战争之城：沿路到达检查站（每轮 5 个），注意弹着预警' : '回到和平之城');
   }
 
   setMode(m: EgoMode): void {
@@ -360,8 +358,6 @@ export class App {
 
   resetEpisode(): void {
     this.sim = this.makeSim();
-    this.autoRestartT = -1;
-    this.wasDone = false;
   }
 
   nextEpisode(): void {
@@ -402,7 +398,7 @@ export class App {
       document.body.classList.remove('menu-open');
       if (e.pointerType === 'mouse' && e.button === 2) { this.gesture = 'right'; this.dragging = true; this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: 0 }); capture(c, e.pointerId); return; }
       const [lx, ly] = toLogical(e.clientX, e.clientY);
-      this.pointers.set(e.pointerId, { x: lx, y: ly, sx: lx, sy: ly, t: performance.now(), moved: 0 });
+      this.pointers.set(e.pointerId, { x: lx, y: ly, sx: lx, sy: ly, t: e.timeStamp, moved: 0 });
       capture(c, e.pointerId);
       this.velX = 0; this.velY = 0;
       if (this.pointers.size === 1) { this.gesture = 'pan'; this.dragging = true; c.classList.add('dragging'); }
@@ -453,8 +449,10 @@ export class App {
       if (this.pointers.size === 0) {
         this.dragging = false; c.classList.remove('dragging');
         // 轻点：双击回到跟随
-        if (p && p.moved < 6 && performance.now() - p.t < 300 && e.pointerType !== 'mouse') {
-          const now = performance.now();
+        // 轻点判定用事件时间戳（e.timeStamp）而不是处理时刻：主线程繁忙时 pointerup 可能比实际抬手晚几百毫秒才被处理，
+        // 用处理时刻会把正常的轻点误判成长按
+        if (p && p.moved < 6 && e.timeStamp - p.t < 300 && e.pointerType !== 'mouse') {
+          const now = e.timeStamp;
           if (now - this.lastTapT < 350) { this.cam.follow = true; $('btn-follow').classList.add('active'); this.velX = 0; this.velY = 0; }
           this.lastTapT = now;
         }
@@ -514,7 +512,9 @@ export class App {
       this.sim.manualSteer = this.manualSteer; this.sim.manualAccel = this.manualAccel;
     }
     // 仿真推进
-    if (!this.paused && this.autoRestartT < 0) {
+    // 连续驾驶：失误（碰撞 / 闯灯 / 被弹着）只闪红光并就地恢复，主车沿原来的路继续开，不跳回起点
+    let flashT = -1;
+    if (!this.paused) {
       this.acc += dt * this.speed;
       let steps = 0;
       const maxSteps = Math.ceil((this.speed * 0.05) / DT) + 2;
@@ -523,21 +523,14 @@ export class App {
         this.acc -= DT;
         steps++;
         if (this.sim.stepCount % CONTROL_EVERY === 0) this.tracker.tick(this.sim);
-        if (this.sim.done) {
-          if (!this.wasDone) {
-            for (const e of this.sim.events) if (e.t > this.sim.time - 0.05 && (e.type === 'collision' || e.type === 'hitStatic' || e.type === 'redLight' || e.type === 'nearMiss')) {
-              this.renderer.flashes.push({ t: e.t, x: e.x, y: e.y, color: e.type === 'nearMiss' ? '#f4d040' : '#ff5048' });
-            }
-            if (this.mode !== 'manual') this.autoRestartT = 1.5;
-          }
-          this.wasDone = true;
-          break;
+        for (const e of this.sim.events) if (e.t > this.sim.time - 0.06 && (e.a === this.sim.ego.id || e.b === this.sim.ego.id) && (e.type === 'collision' || e.type === 'hitStatic' || e.type === 'redLight' || e.type === 'nearMiss')) {
+          this.renderer.flashes.push({ t: e.t, x: e.x, y: e.y, color: e.type === 'nearMiss' ? '#f4d040' : '#ff5048' });
+          if (e.type !== 'nearMiss') { flashT = e.t; this.toast(e.type === 'collision' ? '发生碰撞：就地恢复后继续行驶' : e.type === 'redLight' ? '闯红灯：就地恢复后继续行驶' : e.type === 'hitStatic' ? '撞到障碍物：就地恢复后继续行驶' : e.type); }
         }
+        if (this.sim.done) { this.paused = true; $('btn-pause').textContent = '▶'; break; }
       }
-    } else if (this.autoRestartT >= 0 && !this.paused) {
-      this.autoRestartT -= dt;
-      if (this.autoRestartT < 0) this.nextEpisode();
     }
+    if (flashT >= 0) this.damageFlash = Math.max(this.damageFlash, 0.8);
     // 雷达叠加：非策略模式 10 Hz 扫描
     if (this.mode !== 'policy' && t - this.lastLidar > 100) { this.sim.computeLidar(); this.lastLidar = t; }
     // 战争特效：爆炸 → 粒子 / 震屏 / 红闪
@@ -609,15 +602,16 @@ export class App {
     bar.classList.toggle('brake', a < 0);
     $('reward').textContent = `累计奖励 ${this.tracker.total.toFixed(1)}`;
     $('episode').textContent = String(this.episodeSeed);
-    $('time').textContent = `${this.sim.time.toFixed(1)}s${this.sim.done ? ` · 结束(${this.sim.doneReason})` : ''}`;
+    $('time').textContent = `${Math.floor(this.sim.time / 60)}:${String(Math.floor(this.sim.time % 60)).padStart(2, '0')}`;
     $('fps').textContent = String(Math.round(this.fps));
     $('city').textContent = `seed ${this.citySeed} · ${this.city.attempt} 次尝试`;
     const m = this.sim.metrics;
-    $('metrics').textContent = `NPC 碰撞 ${m.collisions - m.egoCollisions} · 主车碰撞 ${m.egoCollisions} · 险情 ${m.nearMisses} · 绘制 ${this.renderer.stats.drawCalls}`;
+    $('metrics').textContent = `里程 ${(m.distance / 1000).toFixed(2)} km · 均速 ${this.sim.time > 1 ? (m.distance / this.sim.time * 3.6).toFixed(0) : 0} km/h · 失误 ${m.recoveries} · 险情 ${m.nearMisses} · 绘制 ${this.renderer.stats.drawCalls}`;
+    $('trip').textContent = `${(m.distance / 1000).toFixed(2)} km · ${this.sim.time > 1 ? (m.distance / this.sim.time * 3.6).toFixed(0) : 0} km/h · 失误 ${m.recoveries}`;
     if (this.war) {
       const cp = this.sim.checkpoint;
       const d = cp ? Math.hypot(cp.x - ego.x, cp.y - ego.y) : 0;
-      $('war-progress').textContent = `检查站 ${this.sim.checkpointIdx}/${this.sim.totalCheckpoints}`;
+      $('war-progress').textContent = `检查站 ${this.sim.checkpointIdx}/${this.sim.totalCheckpoints} · 已完成 ${this.sim.metrics.missions} 轮`;
       $('war-dist').textContent = cp ? `${Math.round(d)} m` : '—';
       $('war-shells').textContent = this.sim.shells.length > 0 ? '⚠ 弹着预警' : '';
       $('war-shells').classList.toggle('alert', this.sim.shells.length > 0);

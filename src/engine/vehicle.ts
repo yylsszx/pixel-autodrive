@@ -45,7 +45,11 @@ export class Vehicle {
   speed: number;
   steer = 0;                 // 当前前轮转角
   steerTarget = 0;
-  accelTarget = 0;           // 期望加速度 m/s²
+  accelTarget = 0;           // 期望加速度 m/s²（每个物理步 = min(plannedAccel, 反应式避让上限)）
+  /** 规划器给出的期望加速度（10 Hz），供 50 Hz 反应式避让取最小值 */
+  plannedAccel = 0;
+  /** 上一个控制周期的航向（估计航向角速度用） */
+  ctrlHeading = 0;
   accel = 0;                 // 当前实际加速度（供奖励/HUD）
   colorIdx = 0;
   isEgo = false;
@@ -65,7 +69,7 @@ export class Vehicle {
     this.id = id;
     this.spec = spec;
     this.x = x; this.y = y; this.heading = heading; this.speed = speed;
-    this.px = x; this.py = y; this.pheading = heading;
+    this.px = x; this.py = y; this.pheading = heading; this.ctrlHeading = heading;
     this.stuckX = x; this.stuckY = y;
   }
 

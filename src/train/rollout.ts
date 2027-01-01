@@ -41,11 +41,14 @@ export interface RolloutResult {
   npcRedLights: number;
   /** NPC 撞到主车（责任在 NPC）的次数 */
   npcFaultEgoCollisions: number;
+  /** 连续驾驶：就地恢复次数（碰撞 / 闯灯 / 撞静态物 / 卡死 / 被弹着）与完成的任务轮数 */
+  recoveries: number;
+  missions: number;
 }
 
 /** 运行一个回合。policy 为 null 时用脚本教师驾驶 */
 export function rollout(world: World, city: City, seed: number, policy: Mlp | null, opts: RolloutOptions = {}): RolloutResult {
-  const cfg: SimConfig = { city, episodeSeed: seed, egoMode: policy ? 'policy' : 'script', policy, world, npcCount: opts.npcCount ?? 12, horizon: opts.horizon ?? 45, npcGenomes: opts.npcGenomes, dagger: opts.dagger === true, war: opts.war === true };
+  const cfg: SimConfig = { city, episodeSeed: seed, egoMode: policy ? 'policy' : 'script', policy, world, npcCount: opts.npcCount ?? 12, horizon: opts.horizon ?? 60, npcGenomes: opts.npcGenomes, dagger: opts.dagger === true, war: opts.war === true };
   const sim = new Sim(cfg);
   const tracker = new RewardTracker(opts.weights);
   const samples: Sample[] = [];
@@ -79,6 +82,7 @@ export function rollout(world: World, city: City, seed: number, policy: Mlp | nu
     reward: tracker.total, parts: { ...tracker.parts }, steps: sim.stepCount, controlSteps, distance: m.distance,
     egoCollisions: m.egoCollisions, redLights: m.redLights, hitStatic: m.hitStatic, nearMisses: m.nearMisses, offRoadTicks: m.offRoadTicks,
     doneReason: sim.doneReason, samples, egoHardBrakes: m.hardBrakeTicks, npcCollisions: m.collisions - m.egoCollisions, npcRedLights: m.npcRedLights, npcFaultEgoCollisions,
+    recoveries: m.recoveries, missions: m.missions,
   };
 }
 

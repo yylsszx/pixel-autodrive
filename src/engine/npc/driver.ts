@@ -1,12 +1,22 @@
-// 脚本级“超级司机”：纯追踪转向 + IDM 跟驰 + 路口让行 / 信号灯 + 车道保持与变道 + 尽头掉头。
-// 这是 NPC 的驾驶内核，也是主车行为克隆阶段的教师；行为差异由 12 维基因组（traits）调制。
+// 脚本级"超级司机"：一条车端自动驾驶流水线（规则版），也是行为克隆阶段的教师。行为差异由 12 维基因组（traits）调制。
+//
+//   感知 perceive()  →  只拿到视野内的车道线、路口几何 / 信号颜色、周围车辆（见 av/perceive.ts）
+//   规划 buildRoute() →  候选方案（每个可见出口一条参考路径）→ 代价比较 → 选定并提交；变道 / 超车基于轨迹预测做安全检查
+//   速度 drive()      →  限速 × 偏好、弯道与转弯的横向加速度限制、前车 IDM、停车线减速剖面、绿灯"能停或能过"的进路口速度
+//   控制 drive()      →  纯追踪横向控制 + 纵向加速度；50 Hz 的反应式紧急避让在仿真核心里执行（reactiveAccel）
+//
+// 对应业界的分层：Apollo 的 EM 规划器（多条参考线各自做路径 / 速度优化后择优）、Autoware 的行为规划模块
+// （变道 / 避让各自提案，经安全检查后执行）、华为 ADS 的"感知 → 预测 → 交互搜索选候选"。
 
-import type { World, Junction, JunctionEntry, Path } from '../world.ts';
+import type { Junction, JunctionEntry, Path } from '../world.ts';
 import { newPath, pathClear, pathPush, pathPointAt, pathNearestS } from '../world.ts';
 import { HALF_WIDTH, LANES_PER_DIR, SPEED_LIMIT, type RoadClass } from '../citynn.ts';
 import type { Vehicle } from '../vehicle.ts';
 import { clamp, smoothstep, signedAngle, cubicBezier, type Vec2 } from '../math.ts';
 import type { Rng } from '../rng.ts';
+import type { Perception, JunctionView, Detected } from '../av/perceive.ts';
+import { shiftLane } from '../av/perceive.ts';
+import { predictAt } from '../av/predict.ts';
 
 export const GENE_COUNT = 12;
 export const GENE_NAMES = ['速度偏好', '车头时距', '最小间距', '加速性', '舒适减速', '礼让程度', '变道意愿', '左转倾向', '右转倾向', '车道偏好', '接受间隙', '分心程度'];
@@ -48,17 +58,20 @@ export function defaultGenome(out = new Float32Array(GENE_COUNT)): Float32Array 
   return out;
 }
 
-/** 教师基因组：稳健、守规矩 */
+/** 教师基因组：稳健、守规矩、加速果断 */
 export function teacherGenome(out = new Float32Array(GENE_COUNT)): Float32Array {
-  const t = [0.45, 0.62, 0.5, 0.4, 0.55, 0.65, 0.3, 0.5, 0.5, 0.6, 0.6, 0.0];
+  const t = [0.5, 0.62, 0.5, 0.62, 0.55, 0.65, 0.3, 0.5, 0.5, 0.6, 0.6, 0.0];
   for (let i = 0; i < GENE_COUNT; i++) out[i] = t[i];
   return out;
 }
 
 export type Turn = 0 | 1 | 2; // 直行 / 左 / 右
 export interface JunctionPlan {
+  junction: Junction;
   junctionId: number;
+  entry: JunctionEntry;
   entryIdx: number;
+  exit: JunctionEntry;
   exitIdx: number;
   turn: Turn;
   path: Path;
@@ -66,7 +79,12 @@ export interface JunctionPlan {
   /** 从路径起点到进口道（停车线 + 1.5 m）的弧长 */
   approachLen: number;
   laneIdxOut: number;
+  /** 进入路口前应处于的车道编号与偏移（左转内侧 / 右转外侧） */
+  laneIdxIn: number;
+  offIn: number;
   targetSpeed: number;
+  /** 路口参考路径上驶出路口（贝塞尔段结束）的弧长 */
+  exitS: number;
 }
 
 export interface DriveState {
@@ -108,20 +126,24 @@ export function newDriveState(): DriveState {
 }
 
 export interface DriveContext {
-  world: World;
-  v: Vehicle;
   t: number;
   dt: number;
-  others: Vehicle[];
-  states: (DriveState | null)[];
+  v: Vehicle;
+  /** 本周期感知结果（规划的环境信息唯一来源） */
+  per: Perception;
   traits: Traits;
   rng: Rng;
-  /** 路口预约（由仿真核心提供）：返回 true 表示允许驶入；拒绝时 out.blockId 为阻挡我的车辆 id */
+  /** 路口通行次序仲裁（由仿真核心提供）：返回 true 表示允许驶入；拒绝时 out.blockId 为阻挡我的车辆 id */
   requestEntry?: (jId: number, entryIdx: number, turn: Turn, out?: { blockId: number }) => boolean;
-  /** 导航目标（战争之城检查站）：出口选择偏向目标方向 */
+  /** 导航目标（战争之城检查站）：出口代价偏向目标方向 */
   goal?: { x: number; y: number } | null;
   /** 弹着预警（战争之城）：{x, y, tImpact} */
   threats?: { x: number; y: number; tImpact: number }[];
+  /** 探测一段车道（仅限视野内的一小段，例如路口出口车道紧邻处） */
+  senseLane: (x: number, y: number, heading: number, laneOff: number, length: number, out: Path) => boolean;
+  /** 点是否位于某个路口区域内 / 按 id 取路口（只用于识别视野内紧邻的下一个路口） */
+  junctionIdAt: (x: number, y: number) => number;
+  junctionById: (id: number) => Junction | null;
 }
 
 export interface RouteInfo {
@@ -145,10 +167,12 @@ export function laneOffset(cls: RoadClass, idx: number): number {
 }
 
 const exitBuf: Path = newPath();
-const straightBuf: Path = newPath();
 const nextBuf: Path = newPath();
 const reqOut = { blockId: -1 };
 const tmpVec: Vec2 = { x: 0, y: 0 };
+/** 纯追踪前视距离 Ld = LD_A + LD_B·v（米），上限 LD_MAX：越短跟踪越紧但越容易抖动 */
+const LD_A = Number(process.env.LD_A ?? 2.5); const LD_B = Number(process.env.LD_B ?? 0.75); const LD_MAX = Number(process.env.LD_MAX ?? 12);
+const predVec: Vec2 = { x: 0, y: 0 };
 
 function copyPath(src: Path, dst: Path): void {
   pathClear(dst);
@@ -160,7 +184,6 @@ function copyPath(src: Path, dst: Path): void {
 
 /** 找到某辆车驶入路口 j 时对应的进口道（行驶方向与进口道外向方向相反） */
 export function findEntry(j: Junction, x: number, y: number, heading: number, hintX?: number, hintY?: number): number {
-  // 优先：行驶方向反平行于进口道外向方向、且最接近 hint（车道路径与路口边界的交点）
   let best = -1;
   let bestScore = -Infinity;
   for (let e = 0; e < j.entries.length; e++) {
@@ -181,53 +204,218 @@ export function findEntry(j: Junction, x: number, y: number, heading: number, hi
   return best;
 }
 
-/** 构建本 tick 的行驶路径（车道保持 / 路口贝塞尔 + 出口车道），并给出路口上下文 */
+// ------------------------------------------------------------------
+// 规划：候选出口 → 代价 → 选定 → 参考路径
+// ------------------------------------------------------------------
+
+interface Candidate { exitIdx: number; turn: Turn; laneIn: number; offIn: number; needShift: boolean; shiftDist: number; feasible: boolean; cost: number; }
+
+/** 为可见路口的每个出口打分。代价 = 驾驶偏好 + 导航方向 + 出口堵塞 + 需要变道 + 来不及变道（不可行） */
+function evaluateExits(ctx: DriveContext, st: DriveState, jv: JunctionView, jS: number): Candidate[] {
+  const v = ctx.v; const tr = ctx.traits;
+  const inLanes = LANES_PER_DIR[jv.entry.cls];
+  const curIdx = st.laneIdx >= 0 && st.laneIdx < inLanes ? st.laneIdx : Math.round(tr.lanePref * (inLanes - 1));
+  const gx = ctx.goal ? ctx.goal.x - jv.junction.x : 0; const gy = ctx.goal ? ctx.goal.y - jv.junction.y : 0;
+  const gl = ctx.goal ? Math.hypot(gx, gy) || 1 : 1;
+  const out: Candidate[] = [];
+  for (let e = 0; e < jv.exits.length; e++) {
+    const ex = jv.exits[e];
+    if (Math.abs(ex.angle) > 2.5) continue; // 掉头出口不选
+    const turn: Turn = ex.angle < -0.6 ? 1 : ex.angle > 0.6 ? 2 : 0;
+    const laneIn = turn === 1 ? 0 : turn === 2 ? inLanes - 1 : curIdx;
+    const offIn = laneOffset(jv.entry.cls, laneIn);
+    const needShift = Math.abs(offIn - st.laneOff) > 0.5;
+    const shiftDist = needShift ? v.speed * 1.8 + 4 : 0;
+    const feasible = !needShift || jS - 3 >= shiftDist;
+    let cost = -Math.log(turn === 0 ? 0.62 : turn === 1 ? tr.pLeft : tr.pRight);
+    if (ctx.goal) { const dot = (ex.entry.dx * gx + ex.entry.dy * gy) / gl; cost += 4.0 * (1 - dot); }
+    if (ex.blocked) cost += 2.5;
+    if (needShift) cost += 0.4;
+    if (!feasible) cost += 8;
+    out.push({ exitIdx: e, turn, laneIn, offIn, needShift, shiftDist, feasible, cost });
+  }
+  return out;
+}
+
+/** 按"代价 + 噪声"选一个候选：教师（主车）近乎确定性地取最优，NPC 按基因组带随机性 */
+function pickCandidate(ctx: DriveContext, cands: Candidate[]): Candidate | null {
+  if (cands.length === 0) return null;
+  const sigma = ctx.v.isEgo ? 0.05 : 0.35;
+  let best: Candidate | null = null; let bestScore = Infinity;
+  for (const c of cands) {
+    const u = Math.max(1e-9, ctx.rng.next());
+    const score = c.cost + sigma * -Math.log(u); // 代价 + Gumbel 噪声（等价于 softmax 采样）
+    if (score < bestScore) { bestScore = score; best = c; }
+  }
+  return best;
+}
+
+/** 折线的最大曲率（相邻段方向变化 / 段长） */
+function maxCurvature(p: Path, from = 2): number {
+  let maxKappa = 0;
+  for (let i = from; i < p.xs.length; i++) {
+    const ax = p.xs[i - 1] - p.xs[i - 2]; const ay = p.ys[i - 1] - p.ys[i - 2];
+    const bx = p.xs[i] - p.xs[i - 1]; const by = p.ys[i] - p.ys[i - 1];
+    const la = Math.hypot(ax, ay) || 1; const lb = Math.hypot(bx, by) || 1;
+    let dh = Math.abs(Math.atan2(ay, ax) - Math.atan2(by, bx)); if (dh > Math.PI) dh = Math.PI * 2 - dh;
+    const kappa = dh / ((la + lb) / 2);
+    if (kappa > maxKappa) maxKappa = kappa;
+  }
+  return maxKappa;
+}
+
+/** 生成经过路口的参考路径：进口车道 → 二次贝塞尔 → 出口车道（可见的一小段），并提交为规划 */
+function commitJunctionPlan(ctx: DriveContext, st: DriveState, lane: Path, jS: number, jv: JunctionView, cand: Candidate, out: Path): JunctionPlan {
+  const j = jv.junction; const entry = jv.entry; const ex = jv.exits[cand.exitIdx].entry;
+  const outLanes = LANES_PER_DIR[ex.cls];
+  let laneIdxOut = cand.turn === 0 && st.laneIdx >= 0 ? Math.min(st.laneIdx, outLanes - 1) : Math.round(ctx.traits.lanePref * (outLanes - 1));
+  if (cand.turn === 2) laneIdxOut = outLanes - 1;
+  if (cand.turn === 1) laneIdxOut = 0;
+  const offOut = laneOffset(ex.cls, laneIdxOut);
+  const jpath = newPath();
+  jpath.clsOut = ex.cls;
+  jpath.cls = entry.cls;
+  for (let i = 0; i < lane.xs.length; i++) {
+    // 至少保留起点（车辆当前位置）：就地恢复后车辆可能已在停车线上 / 路口内，此时 jS ≈ 0，进口段为空
+    if (i > 0 && lane.cum[i] > jS - 0.5) break;
+    pathPush(jpath, lane.xs[i], lane.ys[i]);
+  }
+  const approachLen = jpath.total;
+  const orx = -ex.dy; const ory = ex.dx;
+  const p3x = ex.x + orx * offOut; const p3y = ex.y + ory * offOut;
+  // 路口段用三次贝塞尔连接：起点 = 进口车道末端，起点切向 = 进口车道在停车线处的方向，
+  // 终点 = 出口车道起点，终点切向 = 出口方向 → 与两侧车道线相切连续，不会有折角（折角会让高速驶入的车跟不住、冲出路面）
+  const nApp = jpath.xs.length;
+  // 起点切向：有进口段时取进口段末端方向；车辆已在路口内（进口段只有一个点）时沿车辆当前航向，保证与车辆姿态相切连续
+  let tInX = Math.cos(ctx.v.heading); let tInY = Math.sin(ctx.v.heading);
+  if (nApp >= 2) {
+    const ax = jpath.xs[nApp - 1] - jpath.xs[nApp - 2]; const ay = jpath.ys[nApp - 1] - jpath.ys[nApp - 2];
+    const al = Math.hypot(ax, ay);
+    if (al > 1e-3) { tInX = ax / al; tInY = ay / al; }
+  }
+  const p0x = jpath.xs[nApp - 1]; const p0y = jpath.ys[nApp - 1];
+  const span = Math.hypot(p3x - p0x, p3y - p0y) || 1;
+  const d1 = Math.max(4, span * 0.42);
+  let p1x = p0x + tInX * d1; let p1y = p0y + tInY * d1;
+  let p2x = p3x - ex.dx * d1; let p2y = p3y - ex.dy * d1;
+  // 其他进口道的等待区（停车线后方、车道中心处，再向后延伸）：贝塞尔若过于靠近，则把控制点向远离方向推
+  const waitZones: number[] = [];
+  for (let e2 = 0; e2 < j.entries.length; e2++) {
+    if (e2 === jv.entryIdx || e2 === cand.exitIdx) continue;
+    const en2 = j.entries[e2];
+    for (const back of [2.5, 5.5]) {
+      const rx2 = -en2.dy; const ry2 = en2.dx;
+      waitZones.push(en2.x - en2.dx * back + rx2 * 1.9, en2.y - en2.dy * back + ry2 * 1.9);
+    }
+  }
+  if (waitZones.length > 0) {
+    const bez = (t: number, out: Vec2): Vec2 => {
+      const mt = 1 - t;
+      out.x = mt * mt * mt * p0x + 3 * t * mt * mt * p1x + 3 * t * t * mt * p2x + t * t * t * p3x;
+      out.y = mt * mt * mt * p0y + 3 * t * mt * mt * p1y + 3 * t * t * mt * p2y + t * t * t * p3y;
+      return out;
+    };
+    for (let iter = 0; iter < 3; iter++) {
+      let minD = Infinity; let worst = -1;
+      for (let q = 0; q <= 10; q++) {
+        const b = bez(q / 10, tmpVec);
+        for (let z = 0; z < waitZones.length; z += 2) {
+          const d = Math.hypot(b.x - waitZones[z], b.y - waitZones[z + 1]);
+          if (d < minD) { minD = d; worst = z; }
+        }
+      }
+      if (minD >= 4.5 || worst < 0) break;
+      const awayX = j.x - waitZones[worst]; const awayY = j.y - waitZones[worst + 1];
+      const al = Math.hypot(awayX, awayY) || 1;
+      p1x += (awayX / al) * 2; p1y += (awayY / al) * 2; p2x += (awayX / al) * 2; p2y += (awayY / al) * 2;
+    }
+  }
+  const N = 28;
+  const bezStart = jpath.xs.length;
+  for (let i = 0; i <= N; i++) {
+    const t = i / N; const mt = 1 - t;
+    tmpVec.x = mt * mt * mt * p0x + 3 * t * mt * mt * p1x + 3 * t * t * mt * p2x + t * t * t * p3x;
+    tmpVec.y = mt * mt * mt * p0y + 3 * t * mt * mt * p1y + 3 * t * t * mt * p2y + t * t * t * p3y;
+    pathPush(jpath, tmpVec.x, tmpVec.y);
+  }
+  const exitS = jpath.total;
+  const headingOut = Math.atan2(ex.dy, ex.dx);
+  if (ctx.senseLane(ex.x, ex.y, headingOut, offOut, 8, exitBuf)) {
+    for (let i = 1; i < exitBuf.xs.length; i++) pathPush(jpath, exitBuf.xs[i], exitBuf.ys[i]);
+  }
+  // 路口内允许车速：直行尽量快，转弯受横向加速度限制（v = sqrt(aLat / κ)），κ 取贝塞尔段的最大曲率
+  let targetSpeed: number;
+  if (cand.turn === 0) targetSpeed = j.signalized ? 14 : 9;
+  else targetSpeed = clamp(Math.sqrt((2.6 + 0.6 * ctx.traits.vFactor) / Math.max(maxCurvature(jpath, bezStart + 2), 1e-4)), 4.5, 9);
+  const plan: JunctionPlan = {
+    junction: j, junctionId: j.id, entry, entryIdx: jv.entryIdx, exit: ex, exitIdx: cand.exitIdx, turn: cand.turn,
+    path: jpath, s: 0, approachLen, laneIdxOut, laneIdxIn: cand.laneIn, offIn: cand.offIn, targetSpeed, exitS,
+  };
+  st.plan = plan;
+  copyPath(jpath, out);
+  return plan;
+}
+
+/** 构建本 tick 的行驶路径（车道保持 / 路口参考路径），并给出路口上下文 */
 export function buildRoute(ctx: DriveContext, st: DriveState, path: Path, info: RouteInfo): void {
   const v = ctx.v;
-  const world = ctx.world;
+  const per = ctx.per;
   info.inJunction = false; info.junction = null; info.entry = null; info.distToLine = -1; info.deadEnd = false; info.approachingDeadEnd = false;
   info.nextJunction = null; info.distToNext = -1;
-  info.cls = world.classAt(v.x, v.y);
+  info.cls = per.cls;
+  // 车道保持参考线：感知到的车道线（平移到当前车道偏移），并从车辆当前位置平滑汇入车道（前 10 m 线性过渡）
+  const lane = per.lane;
+  shiftLane(lane, per.laneOff, st.laneOff, v.heading);
+  blendFromVehicle(lane, v);
   if (st.plan) {
     const p = st.plan;
     // 进度只允许在 [s-1, s+2.5] 窗口内推进，避免急弯处跳到路径后段
-    const s = pathNearestS(p.path, v.x, v.y, Math.max(0, p.s - 1), p.s + 2.5);
+    let s = pathNearestS(p.path, v.x, v.y, Math.max(0, p.s - 1), p.s + 2.5);
+    // 车辆若已偏离窗口内的路径点（例如刚驶出弯道），在剩余路径上重新找最近点，避免进度"卡住"
+    pathPointAt(p.path, s, tmpVec);
+    if (Math.hypot(v.x - tmpVec.x, v.y - tmpVec.y) > 1.5) {
+      const s2 = pathNearestS(p.path, v.x, v.y, Math.max(0, p.s - 1));
+      if (Math.hypot(v.x - pathPointAt(p.path, s2, tmpVec).x, v.y - tmpVec.y) < Math.hypot(v.x - pathPointAt(p.path, s, tmpVec).x, v.y - tmpVec.y)) s = s2;
+    }
     p.s = s;
     if (s >= p.path.total - 4.0) {
       st.plan = null;
       st.laneIdx = p.laneIdxOut;
-      st.laneOff = st.laneOffTo = st.laneOffFrom = laneOffset(p.path.clsOut, p.laneIdxOut);
+      st.laneOff = st.laneOffTo = st.laneOffFrom = laneOffset(p.exit.cls, p.laneIdxOut);
       st.laneT = 1;
       st.laneChanging = false;
     } else {
       copyPath(p.path, path);
-      const j = world.junction(p.junctionId);
+      const j = p.junction;
       info.junction = j;
-      info.entry = j && p.entryIdx < j.entries.length ? j.entries[p.entryIdx] : null;
-      // 是否越过停车线：用车辆在进口道内向上的投影判断（停车线在进口道边界点后方 1.5 m）
-      if (info.entry) {
-        const e = info.entry;
-        const along = (v.x - e.x) * -e.dx + (v.y - e.y) * -e.dy;
-        info.inJunction = along > -1.5;
-        info.distToLine = info.inJunction ? -1 : -along - 3.0;
-      } else {
-        info.inJunction = true;
-        info.distToLine = -1;
-      }
-      // 前瞻：驶过停车线后，沿出口车道向前看 40 m，找紧邻的下一个路口（到其停车线的距离）
+      info.entry = p.entry;
+      const e = p.entry;
+      const along = (v.x - e.x) * -e.dx + (v.y - e.y) * -e.dy;
+      info.inJunction = along > -1.5;
+      info.distToLine = info.inJunction ? -1 : -along - 3.0;
+      // 前瞻：驶过停车线后，沿出口车道向前看 30 m，找紧邻的下一个路口（到其停车线的距离）
       if (info.inJunction && s > p.approachLen - 2) {
         const n = p.path.xs.length;
         if (n >= 2) {
           const hd = Math.atan2(p.path.ys[n - 1] - p.path.ys[n - 2], p.path.xs[n - 1] - p.path.xs[n - 2]);
-          if (world.lanePath(p.path.xs[n - 1], p.path.ys[n - 1], hd, laneOffset(p.path.clsOut, p.laneIdxOut), 40, nextBuf)) {
+          if (ctx.senseLane(p.path.xs[n - 1], p.path.ys[n - 1], hd, laneOffset(p.exit.cls, p.laneIdxOut), 30, nextBuf)) {
             for (let i = 1; i < nextBuf.xs.length; i++) {
-              const nid = world.junctionIdAt(nextBuf.xs[i], nextBuf.ys[i]);
+              const nid = ctx.junctionIdAt(nextBuf.xs[i], nextBuf.ys[i]);
               if (nid < 0 || nid === p.junctionId) continue;
-              const nj = world.junction(nid);
+              const nj = ctx.junctionById(nid);
               if (nj && nj.entries.length >= 2) { info.nextJunction = nj; info.distToNext = (p.path.total - s) + nextBuf.cum[i] - 3; }
               break;
             }
           }
+        }
+      }
+      // 已提交但尚未开始变道，而来不及完成变道 → 改选仍可行的出口（优先代价最低者）
+      if (!info.inJunction && p.turn !== 0 && !st.laneChanging && Math.abs(st.laneOff - p.offIn) > 0.5 && info.distToLine < v.speed * 1.8 + 6 && per.junction && per.junction.junction === j && lane.xs.length >= 2) {
+        const alts = evaluateExits(ctx, st, per.junction, info.distToLine + 3).filter((c) => c.feasible && c.exitIdx !== p.exitIdx).sort((a, b) => a.cost - b.cost);
+        if (alts.length > 0) {
+          commitJunctionPlan(ctx, st, lane, info.distToLine + 3, per.junction, alts[0], path);
+          info.s = 0;
+          return;
         }
       }
       info.s = s;
@@ -246,188 +434,32 @@ export function buildRoute(ctx: DriveContext, st: DriveState, path: Path, info: 
       return;
     }
   }
-  // 车道保持路径
-  const lane = world.lanePathBuf;
-  const ok = world.lanePath(v.x, v.y, v.heading, st.laneOff, 70, lane);
-  if (!ok || lane.xs.length < 2) {
-    pathClear(path);
-    pathPush(path, v.x, v.y);
-    pathPush(path, v.x + Math.cos(v.heading) * 5, v.y + Math.sin(v.heading) * 5);
+  if (lane.xs.length < 2) {
+    copyPath(lane, path);
     info.s = 0;
     info.deadEnd = true;
     return;
   }
-  info.cls = lane.cls;
-  // 前方路口：沿车道扫描；外侧车道可能擦过路口区域，再沿中心线扫一遍
-  let jS = -1;
-  let jId = -1;
-  for (let i = 1; i < lane.xs.length; i++) {
-    const id = world.junctionIdAt(lane.xs[i], lane.ys[i]);
-    if (id >= 0) { jS = lane.cum[i]; jId = id; break; }
-  }
-  if (jId < 0 && Math.abs(st.laneOff) > 0.3 && world.lanePath(v.x, v.y, v.heading, 0, 70, straightBuf)) {
-    for (let i = 1; i < straightBuf.xs.length; i++) {
-      const id = world.junctionIdAt(straightBuf.xs[i], straightBuf.ys[i]);
-      if (id >= 0) { jS = straightBuf.cum[i]; jId = id; break; }
-    }
-  }
-  if (jS < 0 || jS > 34) {
+  const jv = per.junction;
+  if (!jv) {
     copyPath(lane, path);
     info.s = 0;
-    info.deadEnd = lane.total < 6 && !lane.endsAtBoundary;
-    info.approachingDeadEnd = lane.total < 22 && !lane.endsAtBoundary;
+    info.deadEnd = per.laneEnds;
+    info.approachingDeadEnd = per.laneTraced < 24 && !per.laneEndsAtBoundary;
     return;
   }
-  const j = world.junction(jId);
-  info.distToLine = jS - 3.0;
-  info.junction = j;
-  if (!j || j.entries.length < 2) {
-    copyPath(lane, path);
-    info.s = 0;
-    return;
-  }
-  // 规划路口：选出口
-  const hitIdx = Math.min(lane.xs.length - 1, Math.max(0, lane.xs.findIndex((_, i) => lane.cum[i] >= jS)));
-  const entryIdx = findEntry(j, v.x, v.y, v.heading, lane.xs[hitIdx], lane.ys[hitIdx]);
-  const entry = j.entries[entryIdx];
-  info.entry = entry;
-  const inDirX = -entry.dx;
-  const inDirY = -entry.dy;
-  // 出口候选：排除掉头出口与“断头路”出口（前方 40 m 内到头且不在区块光晕边界上）
-  const exitsAll: { idx: number; turn: Turn; w: number; dead: boolean }[] = [];
-  for (let e = 0; e < j.entries.length; e++) {
-    if (e === entryIdx) continue;
-    const ex = j.entries[e];
-    const a = signedAngle(inDirX, inDirY, ex.dx, ex.dy);
-    if (Math.abs(a) > 2.5) continue; // 掉头出口不选
-    const turn: Turn = a < -0.6 ? 1 : a > 0.6 ? 2 : 0;
-    const dead = world.isDeadEnd(ex.x, ex.y, Math.atan2(ex.dy, ex.dx), 400);
-    exitsAll.push({ idx: e, turn, w: turn === 0 ? 0.62 : turn === 1 ? ctx.traits.pLeft : ctx.traits.pRight, dead });
-  }
-  const exits = exitsAll.some((e) => !e.dead) ? exitsAll.filter((e) => !e.dead) : exitsAll;
-  if (exits.length === 0) {
-    copyPath(lane, path);
-    info.s = 0;
-    return;
-  }
-  // 目标导向：出口方向与"路口→目标"方向的夹角越小权重越大（exp(4·cos)），无目标时按转向偏好
-  let pick: { idx: number; turn: Turn; w: number; dead: boolean } | null = null;
-  if (ctx.goal) {
-    // 目标导向：85% 选与"路口→目标"方向最一致的出口（平局按转向偏好），其余按 exp(3.5·cos) 加权随机，
-    // 保证检查站任务能沿路网到达，同时保留一点随机性
-    const gx = ctx.goal.x - j.x; const gy = ctx.goal.y - j.y;
-    const gl = Math.hypot(gx, gy) || 1;
-    let best = -Infinity;
-    for (const e of exits) {
-      const en = j.entries[e.idx];
-      const dot = (en.dx * gx + en.dy * gy) / gl;
-      e.w *= Math.exp(3.5 * dot);
-      if (dot > best + 0.05 || (Math.abs(dot - best) <= 0.05 && pick && e.w > pick.w)) { best = dot; pick = e; }
-    }
-    if (ctx.rng.next() < 0.85 && pick) { /* 使用最优出口 */ } else pick = null;
-  }
-  if (!pick) {
-    let total = 0;
-    for (const e of exits) total += e.w;
-    let r = ctx.rng.next() * total;
-    pick = exits[0];
-    for (const e of exits) { r -= e.w; if (r <= 0) { pick = e; break; } }
-  }
-  let ex = j.entries[pick.idx];
-  const outLanes = LANES_PER_DIR[ex.cls];
-  let laneIdxOut = pick.turn === 0 && st.laneIdx >= 0 ? Math.min(st.laneIdx, outLanes - 1) : Math.round(ctx.traits.lanePref * (outLanes - 1));
-  if (pick.turn === 2) laneIdxOut = outLanes - 1;
-  if (pick.turn === 1) laneIdxOut = 0;
-  // 多车道道路上左转必须从内侧车道出发：距离不足则改选直行 / 右转
-  const inLanes = LANES_PER_DIR[entry.cls];
-  const curIdx = st.laneIdx >= 0 ? st.laneIdx : Math.round(ctx.traits.lanePref * (inLanes - 1));
-  if (pick.turn === 1 && inLanes > 1 && curIdx !== 0 && jS < 26) {
-    const alt = exits.filter((e) => e.turn !== 1);
-    if (alt.length > 0) { pick = alt[ctx.rng.int(alt.length)]; }
-  }
-  // 进入路口前的车道：右转走外侧、左转走内侧（若距离允许则先变道）
-  let laneIdxIn = curIdx;
-  if (pick.turn === 2) laneIdxIn = inLanes - 1;
-  if (pick.turn === 1) laneIdxIn = 0;
-  const offIn = laneOffset(entry.cls, laneIdxIn);
-  if (jS > 22 && Math.abs(offIn - st.laneOffTo) > 0.5) {
-    st.laneOffFrom = st.laneOff;
-    st.laneOffTo = offIn;
-    st.laneT = 0;
-    st.laneChanging = true;
-    st.laneIdx = laneIdxIn;
-  }
-  ex = j.entries[pick.idx];
-  const offOut = laneOffset(ex.cls, laneIdxOut);
-  const jpath = newPath();
-  jpath.clsOut = ex.cls;
-  jpath.cls = entry.cls;
-  for (let i = 0; i < lane.xs.length; i++) {
-    if (lane.cum[i] > jS - 0.5) break;
-    pathPush(jpath, lane.xs[i], lane.ys[i]);
-  }
-  const approachLen = jpath.total;
-  const ox = ex.dx; const oy = ex.dy;
-  const orx = -oy; const ory = ox;
-  const p3x = ex.x + orx * offOut; const p3y = ex.y + ory * offOut;
-  {
-    // 统一使用经过路口质心附近的二次贝塞尔（直行时近似直线）；若路径靠近其他进口道的等待区，则把中点推离
-    const rx = inDirY; const ry = -inDirX;
-    const p0x = entry.x + rx * st.laneOff; const p0y = entry.y + ry * st.laneOff;
-    let pmx = j.x; let pmy = j.y;
-    // 其他进口道的等待区（停车线后方、车道中心处，再向后延伸）
-    const waitZones: number[] = [];
-    for (let e2 = 0; e2 < j.entries.length; e2++) {
-      if (e2 === entryIdx || e2 === pick.idx) continue;
-      const en2 = j.entries[e2];
-      for (const back of [2.5, 5.5]) {
-        const rx2 = -en2.dy; const ry2 = en2.dx; // 该进口道行驶方向（内向）的右侧
-        waitZones.push(en2.x - en2.dx * back + rx2 * 1.9, en2.y - en2.dy * back + ry2 * 1.9);
-      }
-    }
-    for (let iter = 0; iter < 3; iter++) {
-      let minD = Infinity; let worst = -1;
-      for (let q = 0; q <= 10; q++) {
-        const t = q / 10; const mt = 1 - t;
-        const bx = mt * mt * p0x + 2 * t * mt * pmx + t * t * p3x; const by = mt * mt * p0y + 2 * t * mt * pmy + t * t * p3y;
-        for (let z = 0; z < waitZones.length; z += 2) {
-          const d = Math.hypot(bx - waitZones[z], by - waitZones[z + 1]);
-          if (d < minD) { minD = d; worst = z; }
-        }
-      }
-      if (minD >= 4.5 || worst < 0) break;
-      const awayX = j.x - waitZones[worst]; const awayY = j.y - waitZones[worst + 1];
-      const al = Math.hypot(awayX, awayY) || 1;
-      pmx += (awayX / al) * 3; pmy += (awayY / al) * 3;
-    }
-    const N = 28;
-    for (let i = 0; i <= N; i++) {
-      const t = i / N;
-      const mt = 1 - t;
-      tmpVec.x = mt * mt * p0x + 2 * t * mt * pmx + t * t * p3x;
-      tmpVec.y = mt * mt * p0y + 2 * t * mt * pmy + t * t * p3y;
-      pathPush(jpath, tmpVec.x, tmpVec.y);
-    }
-  }
-  {
-    const headingOut = Math.atan2(oy, ox);
-    if (world.lanePath(ex.x, ex.y, headingOut, offOut, 8, exitBuf)) {
-      for (let i = 1; i < exitBuf.xs.length; i++) pathPush(jpath, exitBuf.xs[i], exitBuf.ys[i]);
-    }
-  }
-  st.plan = {
-    junctionId: jId, entryIdx, exitIdx: pick.idx, turn: pick.turn, path: jpath, s: 0, approachLen, laneIdxOut,
-    targetSpeed: pick.turn === 0 ? 9 : pick.turn === 1 ? 6.5 : 5,
-  };
-  copyPath(jpath, path);
+  info.distToLine = jv.distToLine;
+  info.junction = jv.junction;
+  info.entry = jv.entry;
+  const pick = pickCandidate(ctx, evaluateExits(ctx, st, jv, jv.distToLine + 3));
+  if (!pick) { copyPath(lane, path); info.s = 0; return; }
+  commitJunctionPlan(ctx, st, lane, jv.distToLine + 3, jv, pick, path);
   info.s = 0;
 }
-
 
 /** 脚本驾驶决策：返回 {steer(目标前轮转角 rad), accel(期望加速度 m/s²)} */
 export function drive(ctx: DriveContext, st: DriveState, path: Path, info: RouteInfo): { steer: number; accel: number } {
   const v = ctx.v;
-  const world = ctx.world;
   const tr = ctx.traits;
   buildRoute(ctx, st, path, info);
   st.signal = -1;
@@ -442,22 +474,47 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
       else st.laneOff = st.laneOffTo = st.laneOffFrom = off;
     }
   }
+  // 路口前变道：左转内侧 / 右转外侧（距离允许则尽早开始，基于预测做安全检查）
+  if (st.plan && !info.inJunction && !st.laneChanging && Math.abs(st.laneOff - st.plan.offIn) > 0.5 && info.distToLine > v.speed * 1.8 + 6 && laneClear(ctx, st.plan.offIn - st.laneOff, v.speed)) {
+    startLaneChange(st, st.plan.offIn, st.plan.laneIdxIn);
+  }
   // 变道进度
   if (st.laneChanging) {
     st.laneT = Math.min(1, st.laneT + ctx.dt / 1.6);
     st.laneOff = st.laneOffFrom + (st.laneOffTo - st.laneOffFrom) * smoothstep(st.laneT);
     if (st.laneT >= 1) { st.laneChanging = false; st.laneOff = st.laneOffTo; }
+    // 中途被挡（目标车道前方近距离出现慢车 / 停车）且进度不到一半 → 退回原车道
+    else if (st.laneT < 0.5 && !laneClear(ctx, st.laneOffTo - st.laneOffFrom, v.speed)) { const f = st.laneOffFrom; st.laneOffFrom = st.laneOffTo; st.laneOffTo = f; st.laneT = 1 - st.laneT; }
   }
   st.blinker = st.plan ? (st.plan.turn === 1 ? 1 : st.plan.turn === 2 ? 2 : 0) : st.laneChanging ? (st.laneOffTo > st.laneOffFrom ? 2 : 1) : 0;
-  // 目标速度
+  // ---- 速度规划
   let vTarget = SPEED_LIMIT[info.cls] * tr.vFactor;
-  if (!info.inJunction && info.distToLine >= 0 && info.distToLine < 30) vTarget = Math.min(vTarget, 7.5);
+  const bConf0 = Math.min(tr.bConf, v.spec.bmax);
+  const dist = info.distToLine;
+  if (!info.inJunction && info.junction && info.entry && dist >= 0) {
+    const j = info.junction;
+    if (st.plan && st.plan.turn !== 0) {
+      // 转弯：按减速剖面把车速降到路口内允许车速
+      vTarget = Math.min(vTarget, Math.sqrt(st.plan.targetSpeed * st.plan.targetSpeed + 2 * bConf0 * 0.85 * Math.max(dist, 0)));
+    } else if (j.signalized) {
+      // 绿灯直行：保证"黄灯亮起时要么能以 4 m/s² 停住、要么能在黄灯 + 全红（3 s）内越过"，否则减速到可停住的速度
+      const sig = ctx.per.junction && ctx.per.junction.junction === j ? ctx.per.junction.signal : -1;
+      if (sig === 0) {
+        const vStop = Math.sqrt(2 * 4.0 * Math.max(dist - 2, 0));
+        const vPass = (dist + 12) / 3.0;
+        if (vTarget > vStop && vTarget < vPass) vTarget = vStop;
+      }
+    } else if (dist < 30 && crossTraffic(ctx, j)) {
+      // 无信号路口且能看到交叉车流：30 m 内压到 7.5 m/s，保证让行停车来得及
+      vTarget = Math.min(vTarget, 7.5);
+    }
+  }
   // 出口处紧邻下一个路口：提前把车速压到 6 m/s，保证下一路口的信号 / 让行停车来得及
   if (info.distToNext >= 0 && info.distToNext < 30) vTarget = Math.min(vTarget, 6);
   const sMe = st.plan || st.uTurn ? info.s : pathNearestS(path, v.x, v.y);
   info.s = sMe;
-  // 曲率限速：前方 4/14/24 m 三点的方向变化
-  if (!info.inJunction && path.total > sMe + 24) {
+  // 曲率限速：前方 4/14/24 m 三点的方向变化（只在真实看到的车道线范围内评估；被前车遮挡后的直线推演段不算）
+  if (!info.inJunction && path.total > sMe + 24 && (st.plan !== null || ctx.per.laneVisible > sMe + 24)) {
     const a = pathPointAt(path, sMe + 4, tmpVec);
     const ax = a.x; const ay = a.y;
     const b = pathPointAt(path, sMe + 14, tmpVec);
@@ -475,7 +532,6 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
     // 尽头：泪滴形掉头
     const fx = Math.cos(v.heading); const fy = Math.sin(v.heading);
     const rx = -fy; const ry = fx;
-    // 回车场内的泪滴形掉头：前进 6 m、向左回旋、回到对向车道
     const up = newPath();
     const p3x = v.x + fx * 0.5 - rx * (2 * st.laneOff + 0.5);
     const p3y = v.y + fy * 0.5 - ry * (2 * st.laneOff + 0.5);
@@ -489,9 +545,8 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
     copyPath(up, path);
     vTarget = 2.8;
   }
-  // 前方路口：信号灯 / 让行
+  // ---- 规则层：弹着 / 信号灯 / 让行 → 停车要求
   let stopGap = -1;
-  // 战争之城：弹着点在前进路径上（2.5 s 内落地）→ 在弹着点前 9 m 停住等待；已越过则继续
   if (ctx.threats && ctx.threats.length > 0 && path.xs.length > 1) {
     for (const th of ctx.threats) {
       const dtI = th.tImpact - ctx.t;
@@ -508,15 +563,19 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
   if (info.junction && info.entry && info.distToLine >= 0 && !info.inJunction) {
     const j = info.junction;
     const canStop = (b: number): boolean => info.distToLine > (v.speed * v.speed) / (2 * b) + 1.0;
+    const sig = ctx.per.junction && ctx.per.junction.junction === j ? ctx.per.junction.signal : -1;
     if (j.signalized) {
-      const sig = world.signalState(j, info.entry, ctx.t);
       st.signal = sig;
-      // 红灯必须停（除非已越过停车线）；黄灯：舒适减速停不住、且需要超过 0.8·bmax 才停住时才通过
-      // 黄灯：已停住或低速且在线前 → 继续等待；否则只有在舒适减速停不住且需要超过 0.8·bmax 时才通过
-      const stopFor = sig === 2 ? info.distToLine > -0.5 : sig === 1 ? (v.speed < 1.0 && info.distToLine > -0.5 ? true : canStop(v.spec.bmax * 0.8)) : false;
+      // 红灯必须停（除非已越过停车线）；黄灯：已停住或低速且在线前 → 等待；否则只有在以 4 m/s² 停不住时才通过
+      const stopFor = sig === 2 ? info.distToLine > -0.5 : sig === 1 ? (v.speed < 1.0 && info.distToLine > -0.5 ? true : !canStop(4.0)) : false;
       if (stopFor) stopGap = info.distToLine;
     }
-    // 预约制：信号允许通行（或无信号）时，还需路口内无冲突车且没有更早的申请者
+    // 不堵在路口里：出口车道紧邻处（路口后方 14 m 内）有停住 / 缓行的同向车时，先在停车线外等待
+    if (stopGap < 0 && info.distToLine < 14 && st.plan && exitLaneBlocked(ctx, st.plan)) {
+      stopGap = info.distToLine;
+      st.status = '路口外等待';
+    }
+    // 通行次序：信号允许通行（或无信号）时，还需路口内无冲突车且没有更早的申请者
     if (stopGap < 0 && info.distToLine < 30 && ctx.requestEntry) {
       const entryIdx = st.plan ? st.plan.entryIdx : findEntry(j, v.x, v.y, v.heading);
       reqOut.blockId = -1;
@@ -528,7 +587,6 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
     }
   }
   st.stopGap = stopGap;
-  // 驶入路口的时刻
   if (info.inJunction) { if (st.commitT < 0) st.commitT = ctx.t; }
   else if (info.distToLine >= 0 || !info.junction) st.commitT = -1;
   // 等待计时
@@ -542,62 +600,96 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
     const ph = Math.sin(ctx.t * 0.7 + v.id * 1.7);
     if (ph > 1 - tr.distraction * 0.5) vTarget *= 0.75;
   }
-  // 前车（路径投影）
+  // ---- 前车与横穿障碍：把感知到的车辆投影到我的路径上
+  //   同向车按当前占用算前车；交叉 / 对向的移动车辆先做轨迹预测，预测会横穿到我路径前方的按"虚拟前车"减速
   let leadGap = Infinity;
   let leadSpeed = 0;
   let leadId = -1;
-  for (let i = 0; i < ctx.others.length; i++) {
-    const o = ctx.others[i];
-    if (o === v) continue;
-    const ddx = o.x - v.x; const ddy = o.y - v.y;
-    if (ddx * ddx + ddy * ddy > 70 * 70) continue;
-    // 交叉 / 对向车流不作为“前车”：路口通行次序由让行逻辑与驶入次序决定，
-    // 只有已经驶入同一路口且先于我驶入的车才需要我在路口内让它先行。
-    // 但停着（或极慢）且横在我路径上的车（例如邻接路口排队等待的车）必须当作障碍，否则会撞上。
+  for (const d of ctx.per.objects) {
+    const o = d.vehicle;
     const sO = pathNearestS(path, o.x, o.y, Math.max(0, sMe - 2));
-    // 让行对象（汇入 / 交叉的冲突车）：不论横向偏移与航向，按它在我路径上的投影当作前车，避免在汇入点撞上
     if (o.id === st.blockId && sO > sMe - 1.5) {
       const gap = sO - sMe - (v.spec.len + o.spec.len) / 2;
       if (gap < leadGap) { leadGap = gap; leadSpeed = o.speed; leadId = o.id; }
       continue;
     }
-    if (Math.cos(o.heading - v.heading) < 0.85 && o.speed > 1.5) {
-      const os = ctx.states[i];
-      const oCommitted = os !== null && os.plan !== null && st.plan !== null && os.plan.junctionId === st.plan.junctionId && os.commitT >= 0;
-      if (!oCommitted || st.commitT >= 0 && st.commitT <= (os as DriveState).commitT + 1e-6) continue;
+    const sameDir = Math.cos(o.heading - v.heading) >= 0.85;
+    if (sameDir && o.speed > 1.5 && d.dist < 30) {
+      // 汇入（道路合并、浅角 / Y 形路口里两条进口道汇向相邻甚至重叠的出口、旁道车正在切进来）：
+      // 同向车按当前车道占用算不出前车，按 1.5 s 后的相对位置判断——对方会落到我的路径上（且在我前方）的，按前车处理
+      const tau = 1.5;
+      predictAt(d, tau, predVec);
+      const sP = pathNearestS(path, predVec.x, predVec.y, Math.max(0, sMe - 2));
+      if (sP > sMe + 1 && sP < sMe + 8 + v.speed * tau) {
+        const pp = pathPointAt(path, sP, tmpVec);
+        if (Math.hypot(predVec.x - pp.x, predVec.y - pp.y) < (v.spec.wid + o.spec.wid) / 2 + 1.0) {
+          const gap = Math.max(sP - sMe - (v.spec.len + o.spec.len) / 2, 0.5);
+          if (gap < leadGap) { leadGap = gap; leadSpeed = o.speed; leadId = o.id; }
+          continue;
+        }
+      }
     }
-    const p = pathPointAt(path, sO, tmpVec);
-    const lat = Math.hypot(o.x - p.x, o.y - p.y);
-    if (lat < (v.spec.wid + o.spec.wid) / 2 + 0.7 && sO > sMe - 1.0) {
-      const gap = sO - sMe - (v.spec.len + o.spec.len) / 2;
+    if (!sameDir && o.speed > 1.5 && !info.inJunction) {
+      // 已在我要进的同一个路口里、且比我先进入的车：按当前占用让行
+      const myJ = st.plan ? st.plan.junctionId : info.junction ? info.junction.id : -1;
+      const oCommitted = d.junctionId >= 0 && d.junctionId === myJ && d.inJunctionSince >= 0;
+      if (!oCommitted || (st.commitT >= 0 && st.commitT <= d.inJunctionSince + 1e-6)) {
+        // 只在"双方大约同时到达冲突点"时才让行：对方明显先到（早已通过）或明显后到（我先过）都不必减速
+        const horizon = Math.min(2.5, Math.max(0.6, (d.dist - 6) / Math.max(v.speed, 3)));
+        let cross = false;
+        for (let k = 1; k <= 5 && !cross; k++) {
+          const oTT = (horizon * k) / 5;
+          predictAt(d, oTT, predVec);
+          const sP = pathNearestS(path, predVec.x, predVec.y, Math.max(0, sMe - 2));
+          const pp = pathPointAt(path, sP, tmpVec);
+          if (Math.hypot(predVec.x - pp.x, predVec.y - pp.y) < 2.5 && sP > sMe + 1 && sP < sMe + 6 + v.speed * horizon) {
+            const myTT = (sP - sMe) / Math.max(v.speed, 2);
+            if (Math.abs(myTT - oTT) < 1.5) cross = true;
+          }
+        }
+        if (!cross) continue;
+        const gap = d.dist - 6;
+        if (gap < leadGap) { leadGap = Math.max(gap, 0.5); leadSpeed = 0; leadId = o.id; }
+        continue;
+      }
+    }
+    // 最近点落在参考线末端之外（例如停在路口出口外、刚好压在车道线可见范围之外的车队）：
+    // 沿末端切向延长投影，仍按占用算前车，否则会"看不见"出口处停住的车
+    let sOcc = sO;
+    let lat: number;
+    if (sO >= path.total - 1e-3 && path.xs.length >= 2) {
+      const n = path.xs.length;
+      const tx = path.xs[n - 1] - path.xs[n - 2]; const ty = path.ys[n - 1] - path.ys[n - 2];
+      const tl = Math.hypot(tx, ty) || 1;
+      const dx = o.x - path.xs[n - 1]; const dy = o.y - path.ys[n - 1];
+      const along = (dx * tx + dy * ty) / tl;
+      if (along > 0) { sOcc = path.total + along; lat = Math.abs((-dx * ty + dy * tx) / tl); } else { lat = Math.hypot(dx, dy); }
+    } else {
+      const p = pathPointAt(path, sO, tmpVec);
+      lat = Math.hypot(o.x - p.x, o.y - p.y);
+    }
+    if (lat < (v.spec.wid + o.spec.wid) / 2 + 0.7 && sOcc > sMe - 1.0) {
+      const gap = sOcc - sMe - (v.spec.len + o.spec.len) / 2;
       if (gap < leadGap) { leadGap = gap; leadSpeed = o.speed; leadId = o.id; }
+    } else if (!sameDir && o.speed <= 1.5 && !info.inJunction && d.dist < 25 && d.dist - 5 < leadGap) {
+      // 停住 / 极慢的横向车（例如正在掉头的车）横在近处 → 按距离当作障碍
+      leadGap = d.dist - 5; leadSpeed = 0; leadId = o.id;
     }
   }
   st.leadId = leadId;
   st.leadGap = leadGap;
-  // 变道决策（多车道、非路口、前车慢）
+  // ---- 超车变道决策（多车道、非路口、前车慢；基于预测检查目标车道）
   if (!info.inJunction && !st.laneChanging && !st.uTurn && st.plan === null && LANES_PER_DIR[info.cls] > 1 && (info.distToLine < 0 || info.distToLine > 22)) {
     const lanes = LANES_PER_DIR[info.cls];
     if (leadId >= 0 && leadGap < 30 && leadSpeed < vTarget - 2 && ctx.rng.next() < tr.laneEager * 0.15) {
       for (const cand of [st.laneIdx + 1, st.laneIdx - 1]) {
         if (cand < 0 || cand >= lanes) continue;
         const off = laneOffset(info.cls, cand);
-        const shift = off - st.laneOff;
-        let blocked = false;
-        for (const o of ctx.others) {
-          if (o === v) continue;
-          const s = (o.x - v.x) * v.fwdX + (o.y - v.y) * v.fwdY;
-          const l = (o.x - v.x) * v.rightX + (o.y - v.y) * v.rightY;
-          if (Math.abs(l - shift) < 2.1 && ((s > -15 && s < 0 && o.speed > v.speed - 1) || (s >= 0 && s < 14))) { blocked = true; break; }
-        }
-        if (!blocked) {
-          st.laneOffFrom = st.laneOff; st.laneOffTo = off; st.laneT = 0; st.laneChanging = true; st.laneIdx = cand;
-          break;
-        }
+        if (laneClear(ctx, off - st.laneOff, v.speed)) { startLaneChange(st, off, cand); break; }
       }
     }
   }
-  // 纵向控制：IDM（有前车）或 P 控制（无前车），叠加停车线虚拟前车
+  // ---- 纵向控制：IDM（有前车）或 P 控制（无前车），叠加停车线 / 弹着减速剖面
   const aMax = Math.min(tr.aMax, v.spec.amax);
   const bConf = Math.min(tr.bConf, v.spec.bmax);
   let a: number;
@@ -610,28 +702,12 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
     a = clamp(1.4 * (vTarget - v.speed), -bConf, aMax);
   }
   if (stopGap > 0) {
-    // 停车线：跟踪减速剖面 v_allow = sqrt(2·b·gap)（b = 0.9·舒适减速度，线前 0.3 m 停住）。
-    // 剖面上匀减速 −b；偏离剖面按 1/0.4 s 的比例修正（高于剖面刹得更狠，低于剖面少刹），模型无滚动阻力，必须主动跟踪而不能“滑行”
+    // 停车点：跟踪减速剖面 v_allow = sqrt(2·b·gap)（b = 0.9·舒适减速度，停车点前 1 m 停住）
     const gap = Math.max(stopGap - 1.0, 0);
     const bProf = bConf * 0.9;
     const vAllow = Math.sqrt(2 * bProf * gap);
     a = Math.min(a, -bProf + (vAllow - v.speed) / 0.4);
     if (gap < 0.3 && v.speed < 0.5) a = Math.min(a, -v.spec.bmax);
-  }
-  // 近距离紧急避让：正前方（范围随车速增大：4 m + 0.5 s 车程）有车身重叠风险的车 → 强减速
-  const emRange = 4 + 0.5 * v.speed;
-  for (let i = 0; i < ctx.others.length; i++) {
-    const o = ctx.others[i];
-    if (o === v) continue;
-    const dx = o.x - v.x; const dy = o.y - v.y;
-    const rr = emRange + 5;
-    if (dx * dx + dy * dy > rr * rr) continue;
-    const ahead = dx * Math.cos(v.heading) + dy * Math.sin(v.heading);
-    const side = Math.abs(-dx * Math.sin(v.heading) + dy * Math.cos(v.heading));
-    const gap = ahead - (v.spec.len + o.spec.len) / 2;
-    if (ahead > 0 && side < (v.spec.wid + o.spec.wid) / 2 + 0.5 && gap < emRange) {
-      a = Math.min(a, -Math.min(v.spec.bmax * 0.6, 1.5 * (emRange - gap) + 1));
-    }
   }
   a = clamp(a, -v.spec.bmax, v.spec.bmax);
   st.targetSpeed = vTarget;
@@ -643,11 +719,101 @@ export function drive(ctx: DriveContext, st: DriveState, path: Path, info: Route
     if (leadId >= 0) vd = Math.min(vd, leadSpeed + Math.sqrt(2 * bConf * Math.max(leadGap - tr.s0, 0)));
     st.desiredSpeed = Math.max(0, vd);
   }
-  // 横向控制：纯追踪
-  const Ld = clamp(2.5 + 0.75 * v.speed, 3.5, 12);
+  // ---- 横向控制：纯追踪（前视距离随车速增大；高速弯道误差见 bench-drive 的 latRms）
+  const Ld = clamp(LD_A + LD_B * v.speed, 3.5, LD_MAX);
   const tgt = pathPointAt(path, sMe + Ld, tmpVec);
   const alpha = signedAngle(Math.cos(v.heading), Math.sin(v.heading), tgt.x - v.x, tgt.y - v.y);
   const steer = clamp(Math.atan2(2 * v.spec.wheelbase * Math.sin(alpha), Ld), -v.spec.steerMax, v.spec.steerMax);
-  st.status = st.uTurn ? '掉头' : st.signal === 2 ? '红灯' : st.yielding ? '让行' : info.inJunction ? (st.plan && st.plan.turn === 1 ? '左转' : st.plan && st.plan.turn === 2 ? '右转' : '通过路口') : st.laneChanging ? '变道' : leadId >= 0 ? '跟车' : '巡航';
+  st.status = st.uTurn ? '掉头' : st.signal === 2 ? '红灯' : st.yielding ? '让行' : st.status === '路口外等待' && stopGap >= 0 && !info.inJunction ? '路口外等待' : info.inJunction ? (st.plan && st.plan.turn === 1 ? '左转' : st.plan && st.plan.turn === 2 ? '右转' : '通过路口') : st.laneChanging ? '变道' : leadId >= 0 ? '跟车' : '巡航';
   return { steer, accel: a };
 }
+
+/** 参考线从车辆当前位置出发汇入车道：把前 BLEND 米的点按比例向车辆侧向偏移，避免换线（驶出路口 / 变道结束）瞬间参考线在车旁"跳一下" */
+const BLEND = 10;
+function blendFromVehicle(lane: Path, v: Vehicle): void {
+  const n = lane.xs.length;
+  if (n < 3 || lane.total < 4) return;
+  const tx = lane.xs[1] - lane.xs[0]; const ty = lane.ys[1] - lane.ys[0];
+  const tl = Math.hypot(tx, ty) || 1;
+  const nx = -ty / tl; const ny = tx / tl; // 左法向
+  const e0 = (v.x - lane.xs[0]) * nx + (v.y - lane.ys[0]) * ny; // 车辆相对参考线起点的横向偏移（左正）
+  if (Math.abs(e0) < 0.05) return;
+  for (let i = 0; i < n && lane.cum[i] < BLEND; i++) {
+    const w = 1 - lane.cum[i] / BLEND;
+    lane.xs[i] += nx * e0 * w; lane.ys[i] += ny * e0 * w;
+  }
+}
+
+function startLaneChange(st: DriveState, offTo: number, laneIdx: number): void {
+  st.laneOffFrom = st.laneOff; st.laneOffTo = offTo; st.laneT = 0; st.laneChanging = true; st.laneIdx = laneIdx;
+}
+
+/** 目标车道（相对本车道横向平移 shift）在我周围是否安全：前方 14 m 无车，后方来车按 2 s 预测不会追上 */
+function laneClear(ctx: DriveContext, shift: number, speed: number): boolean {
+  const v = ctx.v;
+  for (const d of ctx.per.objects) {
+    const o = d.vehicle;
+    const dx = o.x - v.x; const dy = o.y - v.y;
+    const s = dx * v.fwdX + dy * v.fwdY;
+    const l = dx * v.rightX + dy * v.rightY;
+    if (Math.abs(l - shift) > 2.1) continue;
+    if (s >= 0 && s < 14) return false;
+    if (s < 0 && s > -18) {
+      if (o.speed > speed - 1 && -s - o.spec.len < 12) return false;
+      predictAt(d, 2, predVec);
+      const s2 = (predVec.x - v.x) * v.fwdX + (predVec.y - v.y) * v.fwdY;
+      if (s2 > -4 - o.spec.len) return false;
+    }
+  }
+  return true;
+}
+
+/** 出口车道是否被堵：把感知到的车辆投影到路口参考路径上，驶出路口处（贝塞尔段结束后 9 m 内）有停住（< 0.5 m/s）的车，
+ *  进去就会卡在路口里 */
+function exitLaneBlocked(ctx: DriveContext, plan: JunctionPlan): boolean {
+  const p = plan;
+  for (const d of ctx.per.objects) {
+    const o = d.vehicle;
+    if (o.speed > 0.5) continue;
+    const sO = pathNearestS(p.path, o.x, o.y, Math.max(0, p.approachLen - 2));
+    if (sO < p.approachLen + 2 || sO > p.exitS + 9) continue;
+    const pt = pathPointAt(p.path, sO, tmpVec);
+    if (Math.hypot(o.x - pt.x, o.y - pt.y) < (ctx.v.spec.wid + o.spec.wid) / 2 + 0.7) return true;
+  }
+  return false;
+}
+
+/** 无信号路口附近（40 m 内）是否有其他车辆在移动或等待 */
+function crossTraffic(ctx: DriveContext, j: Junction): boolean {
+  for (const d of ctx.per.objects) {
+    const o = d.vehicle;
+    const dj = Math.hypot(o.x - j.x, o.y - j.y);
+    if (dj > 40) continue;
+    if (o.speed > 1 || d.inJunctionSince >= 0) return true;
+    if (dj < 26) return true; // 停在别的进口道前排队
+  }
+  return false;
+}
+
+/** 50 Hz 反应式紧急避让：正前方（范围随车速增大：4 m + 0.5 s 车程）有车身重叠风险的车 → 返回加速度上限，否则返回 null */
+export function reactiveAccel(v: Vehicle, objects: Detected[]): number | null {
+  const emRange = 4 + 0.5 * v.speed;
+  const fx = Math.cos(v.heading); const fy = Math.sin(v.heading);
+  let best: number | null = null;
+  for (const d of objects) {
+    const o = d.vehicle;
+    const dx = o.x - v.x; const dy = o.y - v.y;
+    const rr = emRange + 5;
+    if (dx * dx + dy * dy > rr * rr) continue;
+    const ahead = dx * fx + dy * fy;
+    const side = Math.abs(-dx * fy + dy * fx);
+    const gap = ahead - (v.spec.len + o.spec.len) / 2;
+    if (ahead > 0 && side < (v.spec.wid + o.spec.wid) / 2 + 0.5 && gap < emRange) {
+      const need = -Math.min(v.spec.bmax * 0.6, 1.5 * (emRange - gap) + 1);
+      if (best === null || need < best) best = need;
+    }
+  }
+  return best;
+}
+
+export type { Perception };

@@ -1,17 +1,20 @@
 // 仿真核心：固定步长（物理 50 Hz，控制 10 Hz），确定性随机流，NPC 生成/回收，
 // 碰撞（车辆 SAT / 静态格）与事件记录，回合终止条件。浏览器与 Node 共用，不依赖 DOM。
 
-import { World, SURF, newPath, pathNearestS, type Path } from './world.ts';
+import { World, SURF, newPath, pathClear, pathNearestS, type Path } from './world.ts';
 import { City, HALF_WIDTH, LANES_PER_DIR, SPEED_LIMIT } from './citynn.ts';
 import { Vehicle, SPECS, NPC_KINDS, NPC_KIND_WEIGHTS, NPC_KINDS_WAR, NPC_KIND_WEIGHTS_WAR, type SpecKind, type VehicleSpec } from './vehicle.ts';
 import { Rng, hash32 } from './rng.ts';
 import { obbOverlap, type ObbCorners } from './math.ts';
-import { drive, buildRoute, newDriveState, traits, defaultGenome, teacherGenome, findEntry, laneOffset, type DriveState, type DriveContext, type RouteInfo, type Traits, type JunctionPlan } from './npc/driver.ts';
+import { drive, buildRoute, newDriveState, traits, defaultGenome, teacherGenome, findEntry, laneOffset, reactiveAccel, type DriveState, type DriveContext, type RouteInfo, type Traits, type JunctionPlan } from './npc/driver.ts';
+import { perceive, newPerception, type Perception, type TrackInfo } from './av/perceive.ts';
 import { observe, OBS_DIM, RAYS, castRay, type RayHit } from './sensors.ts';
 import type { Mlp } from './nn.ts';
 
 export const DT = 0.02;
 export const CONTROL_EVERY = 5;
+/** 就地恢复的最长时长（s）：刹停后即重新规划 */
+export const RECOVER_MAX = 3.0;
 export const CONTROL_DT = DT * CONTROL_EVERY;
 /** 策略输出的期望车速上限（m/s） */
 export const V_DES_MAX = 25;
@@ -31,6 +34,8 @@ export interface SimConfig {
   dagger?: boolean;
   /** 战争之城：弹着预警、检查站任务 */
   war?: boolean;
+  /** 连续驾驶（默认开启）：碰撞 / 闯灯 / 卡死 / 被弹着只记事件并就地恢复继续行驶，不结束回合；到达 horizon 才结束 */
+  continuous?: boolean;
   /** 主车生成点附近搜索的起点（默认城市中心） */
 }
 
@@ -57,6 +62,10 @@ export interface SimMetrics {
   npcRedLights: number;
   shellHits: number;
   checkpoints: number;
+  /** 就地恢复次数（碰撞 / 闯灯 / 卡死 / 被弹着） */
+  recoveries: number;
+  /** 完成的任务数（战争之城） */
+  missions: number;
 }
 
 export class Sim {
@@ -111,8 +120,16 @@ export class Sim {
   egoPathContinuity = false;
   egoOffRoad = false;
   egoSignal = -1;
-  readonly metrics: SimMetrics = { collisions: 0, egoCollisions: 0, hitStatic: 0, redLights: 0, nearMisses: 0, offRoadTicks: 0, hardBrakeTicks: 0, ticks: 0, distance: 0, npcRedLights: 0, shellHits: 0, checkpoints: 0 };
+  readonly metrics: SimMetrics = { collisions: 0, egoCollisions: 0, hitStatic: 0, redLights: 0, nearMisses: 0, offRoadTicks: 0, hardBrakeTicks: 0, ticks: 0, distance: 0, npcRedLights: 0, shellHits: 0, checkpoints: 0, recoveries: 0, missions: 0 };
   nextId = 1;
+  /** 连续驾驶模式 */
+  readonly continuous: boolean;
+  /** 主车就地恢复剩余时间（> 0：刹停等待，不规划） */
+  /** 就地恢复剩余时间（s）：刹停后重新规划；停稳前最多持续 RECOVER_MAX 秒 */
+  private egoRecoverT = 0;
+  /** 每辆车的感知结果（与 vehicles 对齐；渲染叠加可读 egoPerception） */
+  readonly perceptions: (Perception | null)[] = [];
+  private track: TrackInfo = { blinkers: [], yawRates: new Float32Array(16), junctionIds: new Int32Array(16), inJunctionSince: new Float64Array(16), inJunctionId: new Int32Array(16), junctionEntry: new Int32Array(16) };
   private lastJunction: number[] = [];
   private prevDistLine: number[] = [];
   private nearMissCooldown: Map<string, number> = new Map();
@@ -157,6 +174,9 @@ export class Sim {
     this.prevDistLine.push(1);
     this.npcPaths.push(this.egoPath);
     this.npcInfos.push(this.egoInfo);
+    this.perceptions.push(newPerception());
+    this.track.inJunctionSince.fill(-1);
+    this.continuous = cfg.continuous ?? true;
     const n = cfg.npcCount ?? 12;
     for (let i = 0; i < n; i++) this.trySpawnNPC(12, 120, true);
   }
@@ -210,7 +230,7 @@ export class Sim {
       if (Math.hypot(ego.x - sh.x, ego.y - sh.y) < 6) {
         this.metrics.shellHits++;
         this.events.push({ t: this.time, type: 'shellHit', a: ego.id, b: 0, x: ego.x, y: ego.y, fault: ego.id });
-        this.terminate('shellHit');
+        this.fail('shellHit');
       }
       // NPC 被炸毁 → 残骸
       for (let k = this.vehicles.length - 1; k >= 0; k--) {
@@ -232,7 +252,8 @@ export class Sim {
       this.checkpointIdx++;
       if (this.checkpointIdx >= this.totalCheckpoints) {
         this.events.push({ t: this.time, type: 'missionComplete', a: ego.id, b: 0, x: cp.x, y: cp.y, fault: 0 });
-        this.terminate('missionComplete');
+        if (this.continuous) { this.metrics.missions++; this.checkpointIdx = 0; this.pickCheckpoint(); }
+        else this.terminate('missionComplete');
       } else this.pickCheckpoint();
     }
     // 观测用的威胁特征：沿路径前方 34 m 内最近弹着点
@@ -347,6 +368,7 @@ export class Sim {
       this.prevDistLine.push(1);
       this.npcPaths.push(newPath());
       this.npcInfos.push({ inJunction: false, junction: null, entry: null, distToLine: -1, s: 0, deadEnd: false, approachingDeadEnd: false, cls: 0, nextJunction: null, distToNext: -1 });
+      this.perceptions.push(newPerception());
       // 车道状态
       const st = this.states[this.states.length - 1]!;
       st.laneIdx = idx;
@@ -416,8 +438,11 @@ export class Sim {
       const o = this.vehicles.find((q) => q.id === id);
       if (!o) { c.inside.delete(id); continue; }
       const os = this.states[this.vehicles.indexOf(o)];
-      const oeIdx = os && os.plan && os.plan.junctionId === jId ? os.plan.entryIdx : findEntry(j, o.x, o.y, o.heading);
-      const oTurn = os && os.plan && os.plan.junctionId === jId ? os.plan.turn : 0;
+      // 意图只来自可观测信息：所在进口道按位置 / 航向判断，转向按可见的转向灯判断
+      const oi = this.vehicles.indexOf(o);
+      const tracked = this.track.inJunctionSince[oi] >= 0 && this.track.inJunctionId[oi] === jId ? this.track.junctionEntry[oi] : -1;
+      const oeIdx = tracked >= 0 && tracked < j.entries.length ? tracked : findEntry(j, o.x, o.y, o.heading);
+      const oTurn = os && os.blinker === 1 ? 1 : os && os.blinker === 2 ? 2 : 0;
       if (conflicts(oeIdx, oTurn, o.heading)) cands.push(o);
     }
     // 登记申请（记录到停车线距离，用于汇入时的优先级）
@@ -430,7 +455,11 @@ export class Sim {
     for (const [id, q] of c.requests) {
       if (id === v.id || !conflicts(q.entryIdx, q.turn, otherVeh(id)?.heading ?? v.heading)) continue;
       const sameMerge = q.entryIdx === entryIdx; // 同一进口道、不同汇入方向：谁更靠近停车线谁先走
-      const blockedHere = (signalized && turn === 1 && isOpposite(q.entryIdx) && q.turn !== 1)
+      // 无信号路口：主干道优先——对方来自更高等级道路（且还在靠近 / 等待）时让它先行
+      const qEntry = j.entries[q.entryIdx];
+      const mainRoadFirst = !signalized && qEntry !== undefined && qEntry.cls > entry.cls && q.dist < 24;
+      const blockedHere = mainRoadFirst
+        || (signalized && turn === 1 && isOpposite(q.entryIdx) && q.turn !== 1)
         || (sameMerge ? q.dist < r.dist - 1.5 || (Math.abs(q.dist - r.dist) <= 1.5 && (q.t < r.t - 0.01 || (Math.abs(q.t - r.t) <= 0.01 && id < v.id)))
           : q.t < r.t - 0.01 || (Math.abs(q.t - r.t) <= 0.01 && id < v.id));
       if (!blockedHere) continue; // 左转让对向；先申请先通行；汇入时靠前者先通行
@@ -455,8 +484,60 @@ export class Sim {
 
   private ctxFor(i: number, tr: Traits): DriveContext {
     const v = this.vehicles[i];
-    return { world: this.world, v, t: this.time, dt: CONTROL_DT, others: this.vehicles, states: this.states, traits: tr, rng: this.rng, requestEntry: (jId, entryIdx, turn, out) => this.requestEntry(jId, entryIdx, turn, v, out) };
+    const per = this.perceptions[i];
+    if (!per) throw new Error('缺少感知结果');
+    return this.ctxBase(v, per, tr);
   }
+
+  /** 用本车感知结果构造驾驶上下文；环境信息只能经由感知与受限的探测函数进入规划器 */
+  private ctxBase(v: Vehicle, per: Perception, tr: Traits): DriveContext {
+    const world = this.world;
+    return {
+      t: this.time, dt: CONTROL_DT, v, per, traits: tr, rng: this.rng,
+      requestEntry: (jId, entryIdx, turn, out) => this.requestEntry(jId, entryIdx, turn, v, out),
+      senseLane: (x, y, heading, off, len, out) => world.lanePath(x, y, heading, off, Math.min(len, 30), out),
+      junctionIdAt: (x, y) => world.junctionIdAt(x, y),
+      junctionById: (id) => world.junction(id),
+    };
+  }
+
+  /** 更新每辆车的可观测追踪信息（航向角速度、所在路口、驶入路口时刻、转向灯），再做一轮感知 */
+  private perceiveAll(): void {
+    const n = this.vehicles.length;
+    const tr = this.track;
+    if (tr.yawRates.length < n) { tr.yawRates = new Float32Array(n * 2); tr.junctionIds = new Int32Array(n * 2); tr.inJunctionSince = new Float64Array(n * 2); tr.inJunctionSince.fill(-1); tr.inJunctionId = new Int32Array(n * 2); tr.junctionEntry = new Int32Array(n * 2); }
+    tr.blinkers.length = n;
+    for (let i = 0; i < n; i++) {
+      const v = this.vehicles[i];
+      const st = this.states[i];
+      let dh = v.heading - v.ctrlHeading;
+      if (dh > Math.PI) dh -= Math.PI * 2; else if (dh < -Math.PI) dh += Math.PI * 2;
+      tr.yawRates[i] = CONTROL_DT > 0 ? dh / CONTROL_DT : 0;
+      v.ctrlHeading = v.heading;
+      const jId = this.world.junctionIdAt(v.x, v.y);
+      tr.junctionIds[i] = jId;
+      if (jId >= 0) {
+        if (tr.inJunctionSince[i] < 0 || tr.inJunctionId[i] !== jId) {
+          tr.inJunctionSince[i] = this.time;
+          // 驶入瞬间记录所在进口道（此时航向仍与进口道一致），路口内按此判断它来自哪条路
+          const jj = this.world.junction(jId);
+          tr.junctionEntry[i] = jj ? findEntry(jj, v.x, v.y, v.heading) : -1;
+        }
+      } else tr.inJunctionSince[i] = -1;
+      tr.inJunctionId[i] = jId;
+      tr.blinkers[i] = st ? st.blinker : 0;
+    }
+    for (let i = 0; i < n; i++) {
+      const v = this.vehicles[i];
+      const st = this.states[i];
+      let per = this.perceptions[i];
+      if (!per) { per = newPerception(); this.perceptions[i] = per; }
+      perceive(this.world, v, st ? st.laneOff : 0, this.vehicles, tr, this.time, per);
+    }
+  }
+
+  /** 主车感知结果（渲染叠加 / 调试用） */
+  get egoPerception(): Perception | null { return this.perceptions[0] ?? null; }
 
   /** 推进一步物理步长 */
   step(): void {
@@ -464,6 +545,16 @@ export class Sim {
     this.time += DT;
     this.stepCount++;
     for (const v of this.vehicles) v.step(DT);
+    // 50 Hz 反应式避让：规划器给出期望加速度（10 Hz），每个物理步再用最新的车辆位置做一次正前方碰撞检查
+    if (this.controlTicks > 0) {
+      for (let i = 0; i < this.vehicles.length; i++) {
+        const v = this.vehicles[i];
+        if (v.backTimer > 0 && !(v.isEgo && this.cfg.egoMode !== 'script')) continue;
+        const per = this.perceptions[i];
+        const g = per ? reactiveAccel(v, per.objects) : null;
+        v.accelTarget = g !== null ? Math.min(v.plannedAccel, g) : v.plannedAccel;
+      }
+    }
     this.metrics.distance += Math.hypot(this.ego.x - this.ego.px, this.ego.y - this.ego.py);
     this.checkCollisions();
     if (this.stepCount % CONTROL_EVERY === 0) this.controlTick();
@@ -475,6 +566,7 @@ export class Sim {
   private controlTick(): void {
     this.controlTicks++;
     this.updateJunctionCtl();
+    this.perceiveAll();
     if (this.cfg.war) this.updateWar();
     // NPC
     for (let i = 0; i < this.vehicles.length; i++) {
@@ -486,18 +578,32 @@ export class Sim {
       const ctx = this.ctxFor(i, tr);
       const out = drive(ctx, st, this.npcPaths[i], this.npcInfos[i]);
       v.steerTarget = out.steer;
-      v.accelTarget = out.accel;
+      v.plannedAccel = out.accel; v.accelTarget = out.accel;
     }
     // 主车
     const ego = this.ego;
-    const egoCtx: DriveContext = { world: this.world, v: ego, t: this.time, dt: CONTROL_DT, others: this.vehicles, states: this.states, traits: this.teacher, rng: this.routeRng, requestEntry: (jId, entryIdx, turn, out) => this.requestEntry(jId, entryIdx, turn, ego, out), goal: this.cfg.war ? this.checkpoint : null, threats: this.cfg.war ? this.shells : undefined };
+    const egoCtx: DriveContext = { ...this.ctxBase(ego, this.perceptions[0] ?? newPerception(), this.teacher), rng: this.routeRng, goal: this.cfg.war ? this.checkpoint : null, threats: this.cfg.war ? this.shells : undefined };
     const prevPlan = this.egoState.plan;
     const prevUTurn = this.egoState.uTurn;
+    if (this.egoRecoverT > 0) {
+      // 就地恢复：刹停、回正方向，期间不规划；停稳（且至少持续 0.3 s）后立即重新规划，最长 RECOVER_MAX 秒
+      this.egoRecoverT -= CONTROL_DT;
+      ego.steerTarget = 0;
+      const stop = ego.speed > 0.3 ? -Math.min(ego.spec.bmax * 0.8, 7.0) : 0;
+      ego.plannedAccel = stop; ego.accelTarget = stop;
+      this.egoInfo.inJunction = false; this.egoInfo.junction = null; this.egoInfo.entry = null; this.egoInfo.distToLine = -1; this.egoInfo.distToNext = -1; this.egoInfo.s = 0;
+      this.egoSignal = -1;
+      this.egoState.signal = -1; this.egoState.yielding = false; this.egoState.stopGap = -1; this.egoState.status = '恢复'; this.egoState.desiredSpeed = 0;
+      this.egoPathContinuity = false;
+      pathClear(this.egoPath);
+      if (ego.speed < 0.3 && this.egoRecoverT < RECOVER_MAX - 0.3) this.egoRecoverT = 0;
+      return;
+    }
     if (this.cfg.egoMode === 'script') {
       // drive() 内部会构建路径
       const out = drive(egoCtx, this.egoState, this.egoPath, this.egoInfo);
       ego.steerTarget = out.steer;
-      ego.accelTarget = out.accel;
+      ego.plannedAccel = out.accel; ego.accelTarget = out.accel;
     } else {
       buildRoute(egoCtx, this.egoState, this.egoPath, this.egoInfo);
     }
@@ -524,17 +630,17 @@ export class Sim {
         : Math.min(ego.spec.amax, 1.6 * (vDes - ego.speed));
       if (t.accel < -4) acc = t.accel;
       ego.steerTarget = steer;
-      ego.accelTarget = acc;
+      ego.plannedAccel = acc; ego.accelTarget = acc;
       this.prevSteer = steer;
       this.prevAccel = acc;
     } else if (this.cfg.egoMode === 'manual') {
       ego.steerTarget = this.manualSteer * ego.spec.steerMax;
       const acc = Math.max(-1, Math.min(1, this.manualAccel));
-      ego.accelTarget = acc > 0 ? acc * ego.spec.amax : acc * ego.spec.bmax;
+      ego.plannedAccel = acc > 0 ? acc * ego.spec.amax : acc * ego.spec.bmax; ego.accelTarget = ego.plannedAccel;
     }
     // 倒车让行期间覆盖驾驶决策：直线倒车
     for (const v of this.vehicles) {
-      if (v.backTimer > 0 && !(v.isEgo && this.cfg.egoMode !== 'script')) { v.accelTarget = -2.5; v.steerTarget = 0; }
+      if (v.backTimer > 0 && !(v.isEgo && this.cfg.egoMode !== 'script')) { v.plannedAccel = -2.5; v.accelTarget = -2.5; v.steerTarget = 0; }
     }
     // 路面 / 事件
     this.updateEgoStatus();
@@ -579,7 +685,7 @@ export class Sim {
     }
     if (this.egoStill - this.egoStillLegit > 20 || this.egoStill > 40) {
       this.events.push({ t: this.time, type: 'stuck', a: ego.id, b: 0, x: ego.x, y: ego.y, fault: ego.id });
-      this.terminate('stuck');
+      this.fail('stuck');
     }
   }
 
@@ -641,7 +747,7 @@ export class Sim {
     if (v.isEgo) {
       this.metrics.redLights++;
       this.events.push({ t: this.time, type: 'redLight', a: v.id, b: 0, x: v.x, y: v.y, fault: v.id });
-      this.terminate('redLight');
+      this.fail('redLight');
     } else {
       this.metrics.npcRedLights++;
       this.events.push({ t: this.time, type: 'npcRedLight', a: v.id, b: 0, x: v.x, y: v.y, fault: v.id });
@@ -691,6 +797,7 @@ export class Sim {
     this.prevDistLine.splice(i, 1);
     this.npcPaths.splice(i, 1);
     this.npcInfos.splice(i, 1);
+    this.perceptions.splice(i, 1);
   }
 
   private checkCollisions(): void {
@@ -722,7 +829,7 @@ export class Sim {
           a.lastHitTime = this.time;
           this.events.push({ t: this.time, type: 'hitStatic', a: a.id, b: 0, x: a.x, y: a.y, fault: a.id });
           this.metrics.hitStatic++;
-          if (a.isEgo) this.terminate('hitStatic');
+          if (a.isEgo) this.fail('hitStatic');
         }
         // 顶在固体上超过 2 s 且几乎不动 → 倒车脱离
         this.staticLast.set(a.id, this.time);
@@ -771,7 +878,7 @@ export class Sim {
           a.lastHitTime = b.lastHitTime = this.time;
           this.events.push({ t: this.time, type: 'collision', a: a.id, b: b.id, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, fault });
           this.metrics.collisions++;
-          if (a.isEgo || b.isEgo) { this.metrics.egoCollisions++; this.terminate('collision'); }
+          if (a.isEgo || b.isEgo) { this.metrics.egoCollisions++; this.fail('collision'); }
         }
         a.speed *= 0.3; b.speed *= 0.3;
         // 相互楔住：持续接触 ≥ 1.5 s 且双方几乎不动 → 低优先级的一方倒车让行
@@ -803,6 +910,27 @@ export class Sim {
     const ca = sa ? sa.commitT : -1; const cb = sb ? sb.commitT : -1;
     if ((ca >= 0) !== (cb >= 0)) return ca >= 0 ? b : a;
     return a.id > b.id ? a : b;
+  }
+
+  /** 主车失误（碰撞 / 闯灯 / 撞静态物 / 卡死 / 被弹着击中）。
+   *  连续驾驶模式：记一次就地恢复——刹停（最长 3 s）、清掉规划与路口申请，然后从当前位置重新感知、规划，继续沿路行驶；
+   *  非连续模式：结束回合。 */
+  private fail(reason: 'collision' | 'redLight' | 'hitStatic' | 'stuck' | 'shellHit'): void {
+    if (!this.continuous) { this.terminate(reason); return; }
+    this.metrics.recoveries++;
+    this.egoRecoverT = RECOVER_MAX;
+    const st = this.egoState;
+    st.plan = null; st.uTurn = null; st.laneIdx = -1; st.laneChanging = false; st.blockId = -1; st.lineCrossed = false; st.commitT = -1;
+    for (const c of this.junctionCtl.values()) c.requests.delete(this.ego.id);
+    this.egoStill = 0; this.egoStillLegit = 0;
+    if (reason === 'stuck') this.ego.backTimer = 1.8;
+  }
+
+  /** 切换战争之城（不中断行驶）：清空弹着 / 检查站状态，从当前位置继续 */
+  setWar(on: boolean): void {
+    this.cfg.war = on;
+    this.shells.length = 0; this.explosions.length = 0; this.checkpoint = null; this.checkpointIdx = 0; this.nextShellT = this.time + 3;
+    this.threatUrgency = 0; this.threatDist = 1;
   }
 
   terminate(reason: string): void {

@@ -6,7 +6,7 @@ import { Rng } from '../engine/rng.ts';
 import { rollout, newPolicy, type Sample } from './rollout.ts';
 import type { PolicyMetrics, NpcEval } from './trainer.ts';
 
-export interface PerSeed { seed: number; reward: number; distance: number; clean: boolean; egoCollisions: number; redLights: number; nearMisses: number; doneReason: string }
+export interface PerSeed { seed: number; reward: number; distance: number; clean: boolean; egoCollisions: number; redLights: number; nearMisses: number; doneReason: string; recoveries: number }
 
 export class WorkerCore {
   readonly city: City;
@@ -73,7 +73,7 @@ export class WorkerCore {
     const perSeed: PerSeed[] = [];
     for (const seed of seeds) {
       const r = rollout(this.world, this.city, seed, net, { npcGenomes, war: this.warFor(seed, warMix) });
-      perSeed.push({ seed, reward: r.reward, distance: r.distance, clean: r.egoCollisions === 0 && r.redLights === 0 && r.doneReason !== 'hitStatic', egoCollisions: r.egoCollisions, redLights: r.redLights, nearMisses: r.nearMisses, doneReason: r.doneReason });
+      perSeed.push({ seed, reward: r.reward, distance: r.distance, clean: r.recoveries === 0, egoCollisions: r.egoCollisions, redLights: r.redLights, nearMisses: r.nearMisses, doneReason: r.doneReason, recoveries: r.recoveries });
     }
     return { metrics: summarize(perSeed), perSeed };
   }

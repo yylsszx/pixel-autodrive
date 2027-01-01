@@ -10,7 +10,7 @@ import { vehicleSprite, signalPoleSprite, signalHeadSprite, setBuildingYawSteps,
 import { RAYS } from '../engine/sensors.ts';
 import type { Fx } from './fx.ts';
 
-export interface OverlayFlags { lidar: boolean; path: boolean; npcPaths: boolean; markers: boolean; }
+export interface OverlayFlags { lidar: boolean; path: boolean; npcPaths: boolean; markers: boolean; perception: boolean; }
 
 /** 渲染用的车辆位姿（可插值） */
 export interface VehiclePose { x: number; y: number; heading: number; vehicle: import('../engine/vehicle.ts').Vehicle; }
@@ -229,6 +229,30 @@ export class Renderer {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     const texMs = this.mark(); if (texMs > this.stats.max.tex) this.stats.max.tex = texMs;
     fx.drawGround(ctx, cam);
+    // ---- 主车感知叠加：视野扇区 / 近距环、看到的车道线（画在地面层之上、建筑之下）
+    if (flags.perception) {
+      const per = sim.egoPerception;
+      if (per) {
+        const [ex0, ey0] = cam.toScreen(ego.x, ego.y, 0.2);
+        ctx.fillStyle = 'rgba(90,230,255,0.11)';
+        ctx.beginPath(); ctx.moveTo(ex0, ey0);
+        const a0 = ego.heading - 1.22; const a1 = ego.heading + 1.22;
+        for (let q = 0; q <= 24; q++) { const a = a0 + (a1 - a0) * q / 24; const [px, py] = cam.toScreen(ego.x + Math.cos(a) * 55, ego.y + Math.sin(a) * 55, 0.2); ctx.lineTo(px, py); }
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = 'rgba(90,230,255,0.5)'; ctx.lineWidth = 1; ctx.stroke();
+        ctx.beginPath();
+        for (let q = 0; q <= 32; q++) { const a = (q / 32) * Math.PI * 2; const [px, py] = cam.toScreen(ego.x + Math.cos(a) * 26, ego.y + Math.sin(a) * 26, 0.2); if (q === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); }
+        ctx.stroke();
+        if (per.lane.xs.length >= 2 && per.laneVisible > 1) {
+          ctx.strokeStyle = 'rgba(120,255,170,0.9)'; ctx.lineWidth = Math.max(1, Math.round(cam.S / 3));
+          ctx.beginPath();
+          for (let q = 0; q < per.lane.xs.length && per.lane.cum[q] <= per.laneVisible; q++) { const [px, py] = cam.toScreen(per.lane.xs[q], per.lane.ys[q], 0.25); if (q === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); }
+          ctx.stroke();
+        }
+        if (per.junction) { const [px, py] = cam.toScreen(per.junction.entry.x, per.junction.entry.y, 0.3); ctx.fillStyle = per.junction.signal === 2 ? '#ff5a44' : per.junction.signal === 1 ? '#f4d040' : per.junction.signal === 0 ? '#5ce08a' : '#ffffff'; ctx.fillRect(Math.round(px) - 2, Math.round(py) - 2, 4, 4); }
+      }
+      drawCalls += 3;
+    }
     // ---- 深度带范围
     let dMin = Infinity; let dMax = -Infinity;
     for (const ch of chunks) { const d = ch.depth; if (d - 70 < dMin) dMin = d - 70; if (d + 70 > dMax) dMax = d + 70; }
@@ -237,11 +261,13 @@ export class Renderer {
     let pendingStatics: { i: number; j: number }[] = [];
     if (!a.viewChanging) {
       const t0 = performance.now();
-      const done = this.ensureLayers(world, cam, war, chunks, 7);
+      this.ensureLayers(world, cam, war, chunks, 7);
       this.stats.bakeMs = performance.now() - t0; if (this.stats.bakeMs > this.stats.max.bake) this.stats.max.bake = this.stats.bakeMs;
       const stale = (ch: { i: number; j: number }): boolean => !this.layerUsable(this.layers.get(this.layerKey(ch, cam, war)), cam);
-      this.stats.pending = done ? 0 : chunks.filter(stale).length;
-      if (!done) pendingStatics = chunks.filter(stale);
+      // 回退列表始终按"图层是否可用"计算：软件渲染下"新鲜"（≤ 2.5°，无需重烘）比"可用"（≤ 0.17°，可直接绘制）宽得多，
+      // 若只在未烘完时才回退，朝向偏差落在两者之间的区块既不画缓存也不回退，追尾视角里建筑会整片消失
+      pendingStatics = chunks.filter(stale);
+      this.stats.pending = pendingStatics.length;
     } else pendingStatics = chunks;
     this.stats.baked = chunks.length - pendingStatics.length;
     // 逐精灵回退时的生成预算：手势期间不生成；否则本帧最多再花 6 ms 生成新精灵
@@ -370,6 +396,20 @@ export class Renderer {
           ctx.fillStyle = st < 0 ? 'rgba(255,255,255,0.7)' : st === 0 ? '#5ce08a' : st === 1 ? '#f4d040' : '#f04a44';
           ctx.fillRect(Math.round(x) - 2, Math.round(y) - 1, 5, 3);
           ctx.fillRect(Math.round(x) - 1, Math.round(y) - 2, 3, 5);
+        }
+      }
+    }
+    // ---- 主车感知叠加：探测到的车辆画框 + 距离
+    if (flags.perception) {
+      const per = sim.egoPerception;
+      if (per) {
+        ctx.strokeStyle = 'rgba(255,214,79,0.9)'; ctx.fillStyle = '#ffd64f'; ctx.lineWidth = 1;
+        ctx.font = `${Math.max(8, Math.round(cam.S * 2))}px monospace`;
+        for (const d of per.objects) {
+          const o = d.vehicle; const [px, py] = cam.toScreen(o.x, o.y, o.spec.h + 0.4);
+          const r = Math.max(3, o.spec.len * cam.S / 2);
+          ctx.strokeRect(Math.round(px - r), Math.round(py - r * 0.6), Math.round(r * 2), Math.round(r * 1.2));
+          ctx.fillText(`${Math.round(d.dist)}m${d.blinker ? (d.blinker === 1 ? '◀' : '▶') : ''}`, Math.round(px + r + 2), Math.round(py));
         }
       }
     }

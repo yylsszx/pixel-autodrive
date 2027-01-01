@@ -138,10 +138,15 @@ await sleep(150);
 s1 = await state();
 check('按住油门 → touchThrottle', s1.thr === true);
 await sleep(1500);
+const heldAccel = await page.evaluate(() => app.sim.ego.plannedAccel);
 await touch('touchEnd', []);
 s1 = await state();
 check('松开油门 → touchThrottle 复位', s1.thr === false);
-check('油门使车辆加速', s1.speed > 1, `${(s1.speed * 3.6).toFixed(0)} km/h`);
+// 油门 → 加速。主车正前方 15 m 内有车时，50 Hz 反应式避让层会按间距限制加速度（手动模式也不能顶着前车走），
+// 此时只验证输入通路（期望加速度为正），否则验证车速确实上升
+const ahead = await page.evaluate(() => (app.sim.egoPerception?.objects ?? []).filter((d) => d.dist < 15 && Math.abs(d.bearing) < 0.4).length);
+if (ahead > 0) check('油门使车辆加速（前方有车，期望加速度为正）', heldAccel > 0, `前方 ${ahead} 辆车，${(s1.speed * 3.6).toFixed(0)} km/h`);
+else check('油门使车辆加速', s1.speed > 1, `${(s1.speed * 3.6).toFixed(0)} km/h`);
 // 刹车
 const brake = await page.evaluate(() => { const r = document.getElementById('touch-brake').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });
 await touch('touchStart', [brake]);
